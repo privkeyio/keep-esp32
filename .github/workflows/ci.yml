@@ -165,6 +165,17 @@ jobs:
           python3 scripts/gen-frost-tr-vectors.py --check
           scripts/build-frost-tr.sh --docker --test
 
+      # The step above runs on x86_64, where k256 and crypto-bigint use their
+      # 64-bit code. The device runs the 32-bit field and scalar code, patched
+      # under components/frost_tr/rust/vendor/; this runs the same tests on it.
+      - name: frost_tr tests on a 32-bit target
+        working-directory: keep-esp32/components/frost_tr/rust
+        env:
+          CARGO_TARGET_I686_UNKNOWN_LINUX_MUSL_LINKER: rust-lld
+        run: |
+          rustup target add i686-unknown-linux-musl
+          cargo test --lib --locked --target i686-unknown-linux-musl
+
       # The device harness links frost_tr built for the runner; frost_tool, the host
       # side of a FROST round, is built by the native CMake with the runner's cargo.
       - name: Build frost_tr for the native tests

@@ -37,6 +37,12 @@ Note that `rng_healthy`, `self_test_ok` and `rng_failed_checks` stay green in al
 
 The device stores FROST threshold key shares, not full private keys. Signing requires coordination with other participants via the Keep CLI over Nostr relays. The device itself never sees the full private key.
 
+## Timing Side Channels
+
+FROST signing runs in `components/frost_tr` on k256 and crypto-bigint. On the ESP32-S3 (Xtensa, no set-on-less-than instruction) the compiler turned their carries and comparisons into conditional branches on secret data: the signing share, and the nonce during `k * G`. Both crates are vendored and patched so that field and scalar arithmetic, and the constant-time table lookup in scalar multiplication, compute those values without branching; see [`components/frost_tr/rust/vendor/README.md`](../components/frost_tr/rust/vendor/README.md). `scripts/check-ct-branches.py` disassembles every device build of `libfrost_tr.a` and fails if the checked functions branch on anything but loop counters.
+
+What this does not cover: it is a check of conditional branches in the listed functions of the shipped code, not a proof of constant time. Memory access patterns are not checked, though the table lookup reads every entry. The protocol code around the arithmetic (parsing, identifiers, the parity of the public group commitment) branches on public data. SHA-512 still branches on its 64-bit additions, and is used only for BIP-32 derivation from the public group key. Power and electromagnetic leakage are not addressed.
+
 ## Storage
 
 FROST shares are stored in a dedicated flash partition that persists across firmware updates. Shares can be exported encrypted with a passphrase for backup.

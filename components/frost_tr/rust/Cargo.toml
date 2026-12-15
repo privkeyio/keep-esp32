@@ -35,3 +35,8 @@ strip = "symbols"
 
 [profile.dev]
 panic = "abort"
+
+# Branch-free carry arithmetic for the 32-bit (Xtensa) build; see vendor/README.md.
+[patch.crates-io]
+crypto-bigint = { path = "vendor/crypto-bigint-0.5.5" }
+k256 = { path = "vendor/k256-0.13.4" }

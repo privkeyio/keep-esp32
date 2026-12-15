@@ -1,0 +1,923 @@
+diff --git a/crypto-bigint-0.5.5/src/limb/add.rs b/crypto-bigint-0.5.5/src/limb/add.rs
+index 0ef793b..922c672 100644
+--- a/crypto-bigint-0.5.5/src/limb/add.rs
++++ b/crypto-bigint-0.5.5/src/limb/add.rs
+@@ -1,6 +1,7 @@
+ //! Limb addition
+ 
+-use crate::{Checked, CheckedAdd, Limb, WideWord, Word, Wrapping, Zero};
++use super::add_carry;
++use crate::{Checked, CheckedAdd, Limb, Wrapping, Zero};
+ use core::ops::{Add, AddAssign};
+ use subtle::CtOption;
+ 
+@@ -8,11 +9,9 @@ impl Limb {
+     /// Computes `self + rhs + carry`, returning the result along with the new carry.
+     #[inline(always)]
+     pub const fn adc(self, rhs: Limb, carry: Limb) -> (Limb, Limb) {
+-        let a = self.0 as WideWord;
+-        let b = rhs.0 as WideWord;
+-        let carry = carry.0 as WideWord;
+-        let ret = a + b + carry;
+-        (Limb(ret as Word), Limb((ret >> Self::BITS) as Word))
++        let (s, c0) = add_carry(self.0, rhs.0);
++        let (s, c1) = add_carry(s, carry.0);
++        (Limb(s), Limb(c0 + c1))
+     }
+ 
+     /// Perform saturating addition.
+diff --git a/crypto-bigint-0.5.5/src/limb/cmp.rs b/crypto-bigint-0.5.5/src/limb/cmp.rs
+index 4cdec5b..ff4a653 100644
+--- a/crypto-bigint-0.5.5/src/limb/cmp.rs
++++ b/crypto-bigint-0.5.5/src/limb/cmp.rs
+@@ -35,7 +35,10 @@ impl Limb {
+     #[inline]
+     pub(crate) const fn ct_is_nonzero(&self) -> CtChoice {
+         let inner = self.0;
+-        CtChoice::from_lsb((inner | inner.wrapping_neg()) >> HI_BIT)
++        // keep-esp32 patch: LLVM folds this idiom into `inner != 0`, which
++        // Xtensa lowers to a branch; the barrier keeps it arithmetic.
++        let x = core::hint::black_box(inner | inner.wrapping_neg());
++        CtChoice::from_lsb(x >> HI_BIT)
+     }
+ 
+     /// Returns the truthy value if `lhs == rhs` and the falsy value otherwise.
+diff --git a/crypto-bigint-0.5.5/src/limb/mul.rs b/crypto-bigint-0.5.5/src/limb/mul.rs
+index 7f8b084..afab4ab 100644
+--- a/crypto-bigint-0.5.5/src/limb/mul.rs
++++ b/crypto-bigint-0.5.5/src/limb/mul.rs
+@@ -1,5 +1,6 @@
+ //! Limb multiplication
+ 
++use super::add_carry;
+ use crate::{Checked, CheckedMul, Limb, WideWord, Word, Wrapping, Zero};
+ use core::ops::{Mul, MulAssign};
+ use subtle::CtOption;
+@@ -8,12 +9,14 @@ impl Limb {
+     /// Computes `self + (b * c) + carry`, returning the result along with the new carry.
+     #[inline(always)]
+     pub const fn mac(self, b: Limb, c: Limb, carry: Limb) -> (Limb, Limb) {
+-        let a = self.0 as WideWord;
+-        let b = b.0 as WideWord;
+-        let c = c.0 as WideWord;
+-        let carry = carry.0 as WideWord;
+-        let ret = a + (b * c) + carry;
+-        (Limb(ret as Word), Limb((ret >> Self::BITS) as Word))
++        let t = (b.0 as WideWord) * (c.0 as WideWord);
++        let (lo, c0) = add_carry(self.0, t as Word);
++        let (lo, c1) = add_carry(lo, carry.0);
++        // Cannot overflow: a + b * c + carry < 2^(2 * BITS).
++        let hi = ((t >> Self::BITS) as Word)
++            .wrapping_add(c0)
++            .wrapping_add(c1);
++        (Limb(lo), Limb(hi))
+     }
+ 
+     /// Perform saturating multiplication.
+diff --git a/crypto-bigint-0.5.5/src/limb/sub.rs b/crypto-bigint-0.5.5/src/limb/sub.rs
+index 0fc7a4a..1ed9e08 100644
+--- a/crypto-bigint-0.5.5/src/limb/sub.rs
++++ b/crypto-bigint-0.5.5/src/limb/sub.rs
+@@ -1,6 +1,7 @@
+ //! Limb subtraction
+ 
+-use crate::{Checked, CheckedSub, Limb, WideWord, Word, Wrapping, Zero};
++use super::sub_borrow;
++use crate::{Checked, CheckedSub, Limb, Wrapping, Zero};
+ use core::ops::{Sub, SubAssign};
+ use subtle::CtOption;
+ 
+@@ -8,11 +9,8 @@ impl Limb {
+     /// Computes `self - (rhs + borrow)`, returning the result along with the new borrow.
+     #[inline(always)]
+     pub const fn sbb(self, rhs: Limb, borrow: Limb) -> (Limb, Limb) {
+-        let a = self.0 as WideWord;
+-        let b = rhs.0 as WideWord;
+-        let borrow = (borrow.0 >> (Self::BITS - 1)) as WideWord;
+-        let ret = a.wrapping_sub(b + borrow);
+-        (Limb(ret as Word), Limb((ret >> Self::BITS) as Word))
++        let (d, b) = sub_borrow(self.0, rhs.0, borrow.0 >> (Self::BITS - 1));
++        (Limb(d), Limb(b.wrapping_neg()))
+     }
+ 
+     /// Perform saturating subtraction.
+diff --git a/crypto-bigint-0.5.5/src/limb.rs b/crypto-bigint-0.5.5/src/limb.rs
+index a5ca957..304127e 100644
+--- a/crypto-bigint-0.5.5/src/limb.rs
++++ b/crypto-bigint-0.5.5/src/limb.rs
+@@ -56,6 +56,26 @@ pub type WideWord = u128;
+ /// Highest bit in a [`Limb`].
+ pub(crate) const HI_BIT: usize = Limb::BITS - 1;
+ 
++// keep-esp32 patch: carries and borrows are computed from the operand and
++// result bits instead of from a double-width sum or a comparison. On targets
++// without a set-on-less-than instruction (Xtensa), LLVM lowers the carry of a
++// double-width add or an `a < b` value to a conditional branch.
++
++/// `a + b`, with the carry out (0 or 1) computed without branches.
++#[inline(always)]
++pub(crate) const fn add_carry(a: Word, b: Word) -> (Word, Word) {
++    let s = a.wrapping_add(b);
++    (s, ((a & b) | ((a | b) & !s)) >> HI_BIT)
++}
++
++/// `a - b - borrow` for `borrow` in {0, 1}, with the borrow out (0 or 1)
++/// computed without branches.
++#[inline(always)]
++pub(crate) const fn sub_borrow(a: Word, b: Word, borrow: Word) -> (Word, Word) {
++    let d = a.wrapping_sub(b).wrapping_sub(borrow);
++    (d, ((!a & b) | ((!a | b) & d)) >> HI_BIT)
++}
++
+ /// Big integers are represented as an array of smaller CPU word-size integers
+ /// called "limbs".
+ // Our PartialEq impl only differs from the default one by being constant-time, so this is safe
+@@ -173,4 +193,53 @@ mod tests {
+         #[cfg(target_pointer_width = "64")]
+         assert_eq!(format!("{:?}", Limb(42)), "Limb(0x000000000000002A)");
+     }
++
++    /// keep-esp32 patch: `adc`, `sbb` and `mac` against double-width
++    /// arithmetic, on edge values and a fixed-seed LCG.
++    #[test]
++    fn carries_match_wide_arithmetic() {
++        use super::{Limb, WideWord, Word};
++
++        const BITS: u32 = Word::BITS;
++        let edges: [Word; 8] = [
++            0,
++            1,
++            2,
++            Word::MAX >> 1,
++            (Word::MAX >> 1) + 1,
++            Word::MAX - 1,
++            Word::MAX,
++            0x5555_5555 as Word,
++        ];
++        let mut seed: u64 = 0x6b65_6570_2d65_7370;
++        let mut next = move || {
++            seed = seed
++                .wrapping_mul(6364136223846793005)
++                .wrapping_add(1442695040888963407);
++            let w = (seed >> 32) as WideWord;
++            ((w << 32) ^ w ^ (seed as WideWord)) as Word
++        };
++        let mut words = edges.to_vec();
++        words.extend((0..40).map(|_| next()));
++
++        for &a in &words {
++            for &b in &words {
++                for &c in &[0, 1, 2, b, Word::MAX] {
++                    let wide = a as WideWord + b as WideWord + c as WideWord;
++                    let (s, carry) = Limb(a).adc(Limb(b), Limb(c));
++                    assert_eq!((s.0, carry.0), (wide as Word, (wide >> BITS) as Word));
++
++                    let wide = a as WideWord + (b as WideWord) * (c as WideWord) + a as WideWord;
++                    let (lo, hi) = Limb(a).mac(Limb(b), Limb(c), Limb(a));
++                    assert_eq!((lo.0, hi.0), (wide as Word, (wide >> BITS) as Word));
++                }
++                for &borrow in &[0, Word::MAX] {
++                    let wide = (a as WideWord)
++                        .wrapping_sub(b as WideWord + (borrow >> (BITS - 1)) as WideWord);
++                    let (d, out) = Limb(a).sbb(Limb(b), Limb(borrow));
++                    assert_eq!((d.0, out.0), (wide as Word, (wide >> BITS) as Word));
++                }
++            }
++        }
++    }
+ }
+diff --git b/k256-0.13.4/src/arithmetic/carry32.rs b/k256-0.13.4/src/arithmetic/carry32.rs
+new file mode 100644
+index 0000000..d16f56a
+--- /dev/null
++++ b/k256-0.13.4/src/arithmetic/carry32.rs
+@@ -0,0 +1,133 @@
++//! keep-esp32 patch: branch-free carries, comparisons and zero tests on 32-bit words.
++//!
++//! Xtensa has no set-on-less-than instruction, so LLVM lowers the carry of a
++//! `u64` add, an `overflowing_add` flag, and an `a < b` or `a == b` value to a
++//! conditional branch on the operands. These helpers compute the same values
++//! from the operand and result bits. The comparisons pass through `black_box`
++//! twice, before and after the sign-bit shift, because LLVM otherwise folds
++//! the bit trick, or the 0/1 result combined with `^`/`&`, back into a compare.
++
++use core::hint::black_box;
++
++/// `a + b` and its carry out (0 or 1).
++#[cfg_attr(target_pointer_width = "64", allow(dead_code))]
++#[inline(always)]
++pub(crate) fn add_carry(a: u32, b: u32) -> (u32, u32) {
++    let s = a.wrapping_add(b);
++    (s, ((a & b) | ((a | b) & !s)) >> 31)
++}
++
++/// `a + b` on `u64`, added as 32-bit halves. Callers guarantee that the sum
++/// does not overflow, exactly as for the `+` it replaces.
++#[cfg_attr(target_pointer_width = "64", allow(dead_code))]
++#[inline(always)]
++pub(crate) fn add64(a: u64, b: u64) -> u64 {
++    debug_assert!(a.checked_add(b).is_some());
++    let (lo, carry) = add_carry(a as u32, b as u32);
++    let hi = ((a >> 32) as u32)
++        .wrapping_add((b >> 32) as u32)
++        .wrapping_add(carry);
++    ((hi as u64) << 32) | (lo as u64)
++}
++
++/// 1 if `x != 0`, otherwise 0.
++#[inline(always)]
++pub(crate) fn is_nonzero(x: u32) -> u32 {
++    black_box(black_box(x | x.wrapping_neg()) >> 31)
++}
++
++/// 1 if `a == b`, otherwise 0.
++#[inline(always)]
++pub(crate) fn eq(a: u32, b: u32) -> u32 {
++    is_nonzero(a ^ b) ^ 1
++}
++
++/// 1 if `a < b`, otherwise 0.
++#[cfg_attr(target_pointer_width = "64", allow(dead_code))]
++#[inline(always)]
++pub(crate) fn lt(a: u32, b: u32) -> u32 {
++    black_box(black_box((!a & b) | ((!a | b) & a.wrapping_sub(b))) >> 31)
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    const EDGES: [u32; 9] = [
++        0,
++        1,
++        2,
++        0x3ff_ffff,
++        0x400_0000,
++        0x7fff_ffff,
++        0x8000_0000,
++        0xffff_fffe,
++        0xffff_ffff,
++    ];
++
++    /// Fixed-seed LCG (Knuth MMIX constants); deterministic, no rand crate.
++    struct Lcg(u64);
++
++    impl Lcg {
++        fn next(&mut self) -> u32 {
++            self.0 = self
++                .0
++                .wrapping_mul(6364136223846793005)
++                .wrapping_add(1442695040888963407);
++            (self.0 >> 32) as u32
++        }
++
++        /// Mixes in edge values so random pairs hit the carry boundaries.
++        fn word(&mut self) -> u32 {
++            match self.next() % 4 {
++                0 => EDGES[(self.next() as usize) % EDGES.len()],
++                1 => EDGES[(self.next() as usize) % EDGES.len()] ^ (self.next() & 0xff),
++                _ => self.next(),
++            }
++        }
++    }
++
++    fn check(a: u32, b: u32) {
++        let wide = a as u64 + b as u64;
++        assert_eq!(
++            add_carry(a, b),
++            (wide as u32, (wide >> 32) as u32),
++            "{a:#x}+{b:#x}"
++        );
++        assert_eq!(is_nonzero(a), (a != 0) as u32);
++        assert_eq!(eq(a, b), (a == b) as u32);
++        assert_eq!(lt(a, b), (a < b) as u32, "{a:#x}<{b:#x}");
++    }
++
++    fn check64(a: u64, b: u64) {
++        if let Some(sum) = a.checked_add(b) {
++            assert_eq!(add64(a, b), sum, "{a:#x}+{b:#x}");
++        }
++    }
++
++    #[test]
++    fn edges() {
++        for &a in &EDGES {
++            for &b in &EDGES {
++                check(a, b);
++                for &c in &EDGES {
++                    for &d in &EDGES {
++                        check64(((a as u64) << 32) | b as u64, ((c as u64) << 32) | d as u64);
++                    }
++                }
++            }
++        }
++    }
++
++    #[test]
++    fn random() {
++        let mut rng = Lcg(0x6b65_6570_2d65_7370);
++        for _ in 0..200_000 {
++            let (a, b) = (rng.word(), rng.word());
++            check(a, b);
++            let x = ((rng.word() as u64) << 32) | rng.word() as u64;
++            let y = ((rng.word() as u64 >> 1) << 32) | rng.word() as u64;
++            check64(x >> (rng.next() % 2), y);
++        }
++    }
++}
+diff --git a/k256-0.13.4/src/arithmetic/field/field_10x26.rs b/k256-0.13.4/src/arithmetic/field/field_10x26.rs
+index 6ea525a..e854fcb 100644
+--- a/k256-0.13.4/src/arithmetic/field/field_10x26.rs
++++ b/k256-0.13.4/src/arithmetic/field/field_10x26.rs
+@@ -1,12 +1,23 @@
+ //! Field element modulo the curve internal modulus using 32-bit limbs.
+ //! Inspired by the implementation in <https://github.com/bitcoin-core/secp256k1>
+ 
++use crate::arithmetic::carry32::{add64, eq, is_nonzero, lt};
+ use crate::FieldBytes;
+ use elliptic_curve::{
+     subtle::{Choice, ConditionallySelectable, ConstantTimeEq, CtOption},
+     zeroize::Zeroize,
+ };
+ 
++/// keep-esp32 patch: `a + b + ...` on `u64` with branch-free carries
++/// (see `carry32`), for the accumulators in `mul_inner`.
++macro_rules! sum64 {
++    ($a:expr $(, $b:expr)* $(,)?) => {{
++        let s: u64 = $a;
++        $(let s = add64(s, $b);)*
++        s
++    }};
++}
++
+ /// Scalars modulo SECP256k1 modulus (2^256 - 2^32 - 2^9 - 2^8 - 2^7 - 2^6 - 2^4 - 1).
+ /// Uses 10 32-bit limbs (little-endian), where in the normalized form
+ /// first 9 contain 26 bits of the value each, and the last one contains 22 bits.
+@@ -179,10 +190,14 @@ impl FieldElement10x26 {
+     /// Checks if the field element is greater or equal to the modulus.
+     fn get_overflow(&self) -> Choice {
+         let m = self.0[2] & self.0[3] & self.0[4] & self.0[5] & self.0[6] & self.0[7] & self.0[8];
+-        let x = (self.0[9] >> 22 != 0)
+-            | ((self.0[9] == 0x3FFFFFu32)
+-                & (m == 0x3FFFFFFu32)
+-                & ((self.0[1] + 0x40u32 + ((self.0[0] + 0x3D1u32) >> 26)) > 0x3FFFFFFu32));
++        // keep-esp32 patch: branch-free forms of the original comparisons.
++        let x = is_nonzero(self.0[9] >> 22)
++            | (eq(self.0[9], 0x3FFFFFu32)
++                & eq(m, 0x3FFFFFFu32)
++                & lt(
++                    0x3FFFFFFu32,
++                    self.0[1] + 0x40u32 + ((self.0[0] + 0x3D1u32) >> 26),
++                ));
+         Choice::from(x as u8)
+     }
+ 
+@@ -250,7 +265,8 @@ impl FieldElement10x26 {
+             & t8
+             & (t9 ^ 0x3C00000u32);
+ 
+-        Choice::from(((z0 == 0) | (z1 == 0x3FFFFFFu32)) as u8)
++        // keep-esp32 patch: branch-free forms of the original comparisons.
++        Choice::from(((is_nonzero(z0) ^ 1) | eq(z1, 0x3FFFFFFu32)) as u8)
+     }
+ 
+     /// Determine if this `FieldElement10x26` is zero.
+@@ -259,18 +275,20 @@ impl FieldElement10x26 {
+     ///
+     /// If zero, return `Choice(1)`.  Otherwise, return `Choice(0)`.
+     pub fn is_zero(&self) -> Choice {
++        // keep-esp32 patch: branch-free form of the original comparison.
+         Choice::from(
+-            ((self.0[0]
+-                | self.0[1]
+-                | self.0[2]
+-                | self.0[3]
+-                | self.0[4]
+-                | self.0[5]
+-                | self.0[6]
+-                | self.0[7]
+-                | self.0[8]
+-                | self.0[9])
+-                == 0) as u8,
++            (is_nonzero(
++                self.0[0]
++                    | self.0[1]
++                    | self.0[2]
++                    | self.0[3]
++                    | self.0[4]
++                    | self.0[5]
++                    | self.0[6]
++                    | self.0[7]
++                    | self.0[8]
++                    | self.0[9],
++            ) ^ 1) as u8,
+         )
+     }
+ 
+@@ -387,16 +405,18 @@ impl FieldElement10x26 {
+         let mut c: u64;
+         let mut d: u64;
+ 
+-        d = a0 * b9
+-            + a1 * b8
+-            + a2 * b7
+-            + a3 * b6
+-            + a4 * b5
+-            + a5 * b4
+-            + a6 * b3
+-            + a7 * b2
+-            + a8 * b1
+-            + a9 * b0;
++        d = sum64!(
++            a0 * b9,
++            a1 * b8,
++            a2 * b7,
++            a3 * b6,
++            a4 * b5,
++            a5 * b4,
++            a6 * b3,
++            a7 * b2,
++            a8 * b1,
++            a9 * b0
++        );
+         // [d 0 0 0 0 0 0 0 0 0] = [p9 0 0 0 0 0 0 0 0 0]
+         let t9 = (d & m) as u32;
+         d >>= 26;
+@@ -407,156 +427,204 @@ impl FieldElement10x26 {
+         c = a0 * b0;
+         debug_assert!(c >> 60 == 0);
+         // [d t9 0 0 0 0 0 0 0 0 c] = [p9 0 0 0 0 0 0 0 0 p0]
+-        d +=
+-            a1 * b9 + a2 * b8 + a3 * b7 + a4 * b6 + a5 * b5 + a6 * b4 + a7 * b3 + a8 * b2 + a9 * b1;
++        d = sum64!(
++            d,
++            a1 * b9,
++            a2 * b8,
++            a3 * b7,
++            a4 * b6,
++            a5 * b5,
++            a6 * b4,
++            a7 * b3,
++            a8 * b2,
++            a9 * b1
++        );
+         debug_assert!(d >> 63 == 0);
+         // [d t9 0 0 0 0 0 0 0 0 c] = [p10 p9 0 0 0 0 0 0 0 0 p0]
+         let u0 = (d & m) as u32;
+         d >>= 26;
+-        c += u0 as u64 * rr0;
++        c = sum64!(c, u0 as u64 * rr0);
+         debug_assert!(u0 >> 26 == 0);
+         debug_assert!(d >> 37 == 0);
+         debug_assert!(c >> 61 == 0);
+         // [d u0 t9 0 0 0 0 0 0 0 0 c-u0*rr0] = [p10 p9 0 0 0 0 0 0 0 0 p0]
+         let t0 = (c & m) as u32;
+         c >>= 26;
+-        c += u0 as u64 * rr1;
++        c = sum64!(c, u0 as u64 * rr1);
+         debug_assert!(t0 >> 26 == 0);
+         debug_assert!(c >> 37 == 0);
+         // [d u0 t9 0 0 0 0 0 0 0 c-u0*rr1 t0-u0*rr0] = [p10 p9 0 0 0 0 0 0 0 0 p0]
+         // [d 0 t9 0 0 0 0 0 0 0 c t0] = [p10 p9 0 0 0 0 0 0 0 0 p0]
+ 
+-        c += a0 * b1 + a1 * b0;
++        c = sum64!(c, a0 * b1, a1 * b0);
+         debug_assert!(c >> 62 == 0);
+         // [d 0 t9 0 0 0 0 0 0 0 c t0] = [p10 p9 0 0 0 0 0 0 0 p1 p0]
+-        d += a2 * b9 + a3 * b8 + a4 * b7 + a5 * b6 + a6 * b5 + a7 * b4 + a8 * b3 + a9 * b2;
++        d = sum64!(
++            d,
++            a2 * b9,
++            a3 * b8,
++            a4 * b7,
++            a5 * b6,
++            a6 * b5,
++            a7 * b4,
++            a8 * b3,
++            a9 * b2
++        );
+         debug_assert!(d >> 63 == 0);
+         // [d 0 t9 0 0 0 0 0 0 0 c t0] = [p11 p10 p9 0 0 0 0 0 0 0 p1 p0]
+         let u1 = (d & m) as u32;
+         d >>= 26;
+-        c += u1 as u64 * rr0;
++        c = sum64!(c, u1 as u64 * rr0);
+         debug_assert!(u1 >> 26 == 0);
+         debug_assert!(d >> 37 == 0);
+         debug_assert!(c >> 63 == 0);
+         // [d u1 0 t9 0 0 0 0 0 0 0 c-u1*rr0 t0] = [p11 p10 p9 0 0 0 0 0 0 0 p1 p0]
+         let t1 = (c & m) as u32;
+         c >>= 26;
+-        c += u1 as u64 * rr1;
++        c = sum64!(c, u1 as u64 * rr1);
+         debug_assert!(t1 >> 26 == 0);
+         debug_assert!(c >> 38 == 0);
+         // [d u1 0 t9 0 0 0 0 0 0 c-u1*rr1 t1-u1*rr0 t0] = [p11 p10 p9 0 0 0 0 0 0 0 p1 p0]
+         // [d 0 0 t9 0 0 0 0 0 0 c t1 t0] = [p11 p10 p9 0 0 0 0 0 0 0 p1 p0]
+ 
+-        c += a0 * b2 + a1 * b1 + a2 * b0;
++        c = sum64!(c, a0 * b2, a1 * b1, a2 * b0);
+         debug_assert!(c >> 62 == 0);
+         // [d 0 0 t9 0 0 0 0 0 0 c t1 t0] = [p11 p10 p9 0 0 0 0 0 0 p2 p1 p0]
+-        d += a3 * b9 + a4 * b8 + a5 * b7 + a6 * b6 + a7 * b5 + a8 * b4 + a9 * b3;
++        d = sum64!(
++            d,
++            a3 * b9,
++            a4 * b8,
++            a5 * b7,
++            a6 * b6,
++            a7 * b5,
++            a8 * b4,
++            a9 * b3
++        );
+         debug_assert!(d >> 63 == 0);
+         // [d 0 0 t9 0 0 0 0 0 0 c t1 t0] = [p12 p11 p10 p9 0 0 0 0 0 0 p2 p1 p0]
+         let u2 = (d & m) as u32;
+         d >>= 26;
+-        c += u2 as u64 * rr0;
++        c = sum64!(c, u2 as u64 * rr0);
+         debug_assert!(u2 >> 26 == 0);
+         debug_assert!(d >> 37 == 0);
+         debug_assert!(c >> 63 == 0);
+         // [d u2 0 0 t9 0 0 0 0 0 0 c-u2*rr0 t1 t0] = [p12 p11 p10 p9 0 0 0 0 0 0 p2 p1 p0]
+         let t2 = (c & m) as u32;
+         c >>= 26;
+-        c += u2 as u64 * rr1;
++        c = sum64!(c, u2 as u64 * rr1);
+         debug_assert!(t2 >> 26 == 0);
+         debug_assert!(c >> 38 == 0);
+         // [d u2 0 0 t9 0 0 0 0 0 c-u2*rr1 t2-u2*rr0 t1 t0] = [p12 p11 p10 p9 0 0 0 0 0 0 p2 p1 p0]
+         // [d 0 0 0 t9 0 0 0 0 0 c t2 t1 t0] = [p12 p11 p10 p9 0 0 0 0 0 0 p2 p1 p0]
+ 
+-        c += a0 * b3 + a1 * b2 + a2 * b1 + a3 * b0;
++        c = sum64!(c, a0 * b3, a1 * b2, a2 * b1, a3 * b0);
+         debug_assert!(c >> 63 == 0);
+         // [d 0 0 0 t9 0 0 0 0 0 c t2 t1 t0] = [p12 p11 p10 p9 0 0 0 0 0 p3 p2 p1 p0]
+-        d += a4 * b9 + a5 * b8 + a6 * b7 + a7 * b6 + a8 * b5 + a9 * b4;
++        d = sum64!(d, a4 * b9, a5 * b8, a6 * b7, a7 * b6, a8 * b5, a9 * b4);
+         debug_assert!(d >> 63 == 0);
+         // [d 0 0 0 t9 0 0 0 0 0 c t2 t1 t0] = [p13 p12 p11 p10 p9 0 0 0 0 0 p3 p2 p1 p0]
+         let u3 = (d & m) as u32;
+         d >>= 26;
+-        c += u3 as u64 * rr0;
++        c = sum64!(c, u3 as u64 * rr0);
+         debug_assert!(u3 >> 26 == 0);
+         debug_assert!(d >> 37 == 0);
+         // [d u3 0 0 0 t9 0 0 0 0 0 c-u3*rr0 t2 t1 t0] = [p13 p12 p11 p10 p9 0 0 0 0 0 p3 p2 p1 p0]
+         let t3 = (c & m) as u32;
+         c >>= 26;
+-        c += u3 as u64 * rr1;
++        c = sum64!(c, u3 as u64 * rr1);
+         debug_assert!(t3 >> 26 == 0);
+         debug_assert!(c >> 39 == 0);
+         // [d u3 0 0 0 t9 0 0 0 0 c-u3*rr1 t3-u3*rr0 t2 t1 t0] = [p13 p12 p11 p10 p9 0 0 0 0 0 p3 p2 p1 p0]
+         // [d 0 0 0 0 t9 0 0 0 0 c t3 t2 t1 t0] = [p13 p12 p11 p10 p9 0 0 0 0 0 p3 p2 p1 p0]
+ 
+-        c += a0 * b4 + a1 * b3 + a2 * b2 + a3 * b1 + a4 * b0;
++        c = sum64!(c, a0 * b4, a1 * b3, a2 * b2, a3 * b1, a4 * b0);
+         debug_assert!(c >> 63 == 0);
+         // [d 0 0 0 0 t9 0 0 0 0 c t3 t2 t1 t0] = [p13 p12 p11 p10 p9 0 0 0 0 p4 p3 p2 p1 p0]
+-        d += a5 * b9 + a6 * b8 + a7 * b7 + a8 * b6 + a9 * b5;
++        d = sum64!(d, a5 * b9, a6 * b8, a7 * b7, a8 * b6, a9 * b5);
+         debug_assert!(d >> 62 == 0);
+         // [d 0 0 0 0 t9 0 0 0 0 c t3 t2 t1 t0] = [p14 p13 p12 p11 p10 p9 0 0 0 0 p4 p3 p2 p1 p0]
+         let u4 = (d & m) as u32;
+         d >>= 26;
+-        c += u4 as u64 * rr0;
++        c = sum64!(c, u4 as u64 * rr0);
+         debug_assert!(u4 >> 26 == 0);
+         debug_assert!(d >> 36 == 0);
+         // [d u4 0 0 0 0 t9 0 0 0 0 c-u4*rr0 t3 t2 t1 t0] = [p14 p13 p12 p11 p10 p9 0 0 0 0 p4 p3 p2 p1 p0]
+         let t4 = (c & m) as u32;
+         c >>= 26;
+-        c += u4 as u64 * rr1;
++        c = sum64!(c, u4 as u64 * rr1);
+         debug_assert!(t4 >> 26 == 0);
+         debug_assert!(c >> 39 == 0);
+         // [d u4 0 0 0 0 t9 0 0 0 c-u4*rr1 t4-u4*rr0 t3 t2 t1 t0] = [p14 p13 p12 p11 p10 p9 0 0 0 0 p4 p3 p2 p1 p0]
+         // [d 0 0 0 0 0 t9 0 0 0 c t4 t3 t2 t1 t0] = [p14 p13 p12 p11 p10 p9 0 0 0 0 p4 p3 p2 p1 p0]
+ 
+-        c += a0 * b5 + a1 * b4 + a2 * b3 + a3 * b2 + a4 * b1 + a5 * b0;
++        c = sum64!(c, a0 * b5, a1 * b4, a2 * b3, a3 * b2, a4 * b1, a5 * b0);
+         debug_assert!(c >> 63 == 0);
+         // [d 0 0 0 0 0 t9 0 0 0 c t4 t3 t2 t1 t0] = [p14 p13 p12 p11 p10 p9 0 0 0 p5 p4 p3 p2 p1 p0]
+-        d += a6 * b9 + a7 * b8 + a8 * b7 + a9 * b6;
++        d = sum64!(d, a6 * b9, a7 * b8, a8 * b7, a9 * b6);
+         debug_assert!(d >> 62 == 0);
+         // [d 0 0 0 0 0 t9 0 0 0 c t4 t3 t2 t1 t0] = [p15 p14 p13 p12 p11 p10 p9 0 0 0 p5 p4 p3 p2 p1 p0]
+         let u5 = (d & m) as u32;
+         d >>= 26;
+-        c += u5 as u64 * rr0;
++        c = sum64!(c, u5 as u64 * rr0);
+         debug_assert!(u5 >> 26 == 0);
+         debug_assert!(d >> 36 == 0);
+         // [d u5 0 0 0 0 0 t9 0 0 0 c-u5*rr0 t4 t3 t2 t1 t0] = [p15 p14 p13 p12 p11 p10 p9 0 0 0 p5 p4 p3 p2 p1 p0]
+         let t5 = (c & m) as u32;
+         c >>= 26;
+-        c += u5 as u64 * rr1;
++        c = sum64!(c, u5 as u64 * rr1);
+         debug_assert!(t5 >> 26 == 0);
+         debug_assert!(c >> 39 == 0);
+         // [d u5 0 0 0 0 0 t9 0 0 c-u5*rr1 t5-u5*rr0 t4 t3 t2 t1 t0] = [p15 p14 p13 p12 p11 p10 p9 0 0 0 p5 p4 p3 p2 p1 p0]
+         // [d 0 0 0 0 0 0 t9 0 0 c t5 t4 t3 t2 t1 t0] = [p15 p14 p13 p12 p11 p10 p9 0 0 0 p5 p4 p3 p2 p1 p0]
+ 
+-        c += a0 * b6 + a1 * b5 + a2 * b4 + a3 * b3 + a4 * b2 + a5 * b1 + a6 * b0;
++        c = sum64!(
++            c,
++            a0 * b6,
++            a1 * b5,
++            a2 * b4,
++            a3 * b3,
++            a4 * b2,
++            a5 * b1,
++            a6 * b0
++        );
+         debug_assert!(c >> 63 == 0);
+         // [d 0 0 0 0 0 0 t9 0 0 c t5 t4 t3 t2 t1 t0] = [p15 p14 p13 p12 p11 p10 p9 0 0 p6 p5 p4 p3 p2 p1 p0]
+-        d += a7 * b9 + a8 * b8 + a9 * b7;
++        d = sum64!(d, a7 * b9, a8 * b8, a9 * b7);
+         debug_assert!(d >> 61 == 0);
+         // [d 0 0 0 0 0 0 t9 0 0 c t5 t4 t3 t2 t1 t0] = [p16 p15 p14 p13 p12 p11 p10 p9 0 0 p6 p5 p4 p3 p2 p1 p0]
+         let u6 = (d & m) as u32;
+         d >>= 26;
+-        c += u6 as u64 * rr0;
++        c = sum64!(c, u6 as u64 * rr0);
+         debug_assert!(u6 >> 26 == 0);
+         debug_assert!(d >> 35 == 0);
+         // [d u6 0 0 0 0 0 0 t9 0 0 c-u6*rr0 t5 t4 t3 t2 t1 t0] = [p16 p15 p14 p13 p12 p11 p10 p9 0 0 p6 p5 p4 p3 p2 p1 p0]
+         let t6 = (c & m) as u32;
+         c >>= 26;
+-        c += u6 as u64 * rr1;
++        c = sum64!(c, u6 as u64 * rr1);
+         debug_assert!(t6 >> 26 == 0);
+         debug_assert!(c >> 39 == 0);
+         // [d u6 0 0 0 0 0 0 t9 0 c-u6*rr1 t6-u6*rr0 t5 t4 t3 t2 t1 t0] = [p16 p15 p14 p13 p12 p11 p10 p9 0 0 p6 p5 p4 p3 p2 p1 p0]
+         // [d 0 0 0 0 0 0 0 t9 0 c t6 t5 t4 t3 t2 t1 t0] = [p16 p15 p14 p13 p12 p11 p10 p9 0 0 p6 p5 p4 p3 p2 p1 p0]
+ 
+-        c += a0 * b7 + a1 * b6 + a2 * b5 + a3 * b4 + a4 * b3 + a5 * b2 + a6 * b1 + a7 * b0;
++        c = sum64!(
++            c,
++            a0 * b7,
++            a1 * b6,
++            a2 * b5,
++            a3 * b4,
++            a4 * b3,
++            a5 * b2,
++            a6 * b1,
++            a7 * b0
++        );
+         debug_assert!(c <= 0x8000007C00000007u64);
+         // [d 0 0 0 0 0 0 0 t9 0 c t6 t5 t4 t3 t2 t1 t0] = [p16 p15 p14 p13 p12 p11 p10 p9 0 p7 p6 p5 p4 p3 p2 p1 p0]
+-        d += a8 * b9 + a9 * b8;
++        d = sum64!(d, a8 * b9, a9 * b8);
+         debug_assert!(d >> 58 == 0);
+         // [d 0 0 0 0 0 0 0 t9 0 c t6 t5 t4 t3 t2 t1 t0] = [p17 p16 p15 p14 p13 p12 p11 p10 p9 0 p7 p6 p5 p4 p3 p2 p1 p0]
+         let u7 = (d & m) as u32;
+         d >>= 26;
+-        c += u7 as u64 * rr0;
++        c = sum64!(c, u7 as u64 * rr0);
+         debug_assert!(u7 >> 26 == 0);
+         debug_assert!(d >> 32 == 0);
+         let d32 = d as u32;
+@@ -564,22 +632,32 @@ impl FieldElement10x26 {
+         // [d u7 0 0 0 0 0 0 0 t9 0 c-u7*rr0 t6 t5 t4 t3 t2 t1 t0] = [p17 p16 p15 p14 p13 p12 p11 p10 p9 0 p7 p6 p5 p4 p3 p2 p1 p0]
+         let t7 = (c & m) as u32;
+         c >>= 26;
+-        c += u7 as u64 * rr1;
++        c = sum64!(c, u7 as u64 * rr1);
+         debug_assert!(t7 >> 26 == 0);
+         debug_assert!(c >> 38 == 0);
+         // [d u7 0 0 0 0 0 0 0 t9 c-u7*rr1 t7-u7*rr0 t6 t5 t4 t3 t2 t1 t0] = [p17 p16 p15 p14 p13 p12 p11 p10 p9 0 p7 p6 p5 p4 p3 p2 p1 p0]
+         // [d 0 0 0 0 0 0 0 0 t9 c t7 t6 t5 t4 t3 t2 t1 t0] = [p17 p16 p15 p14 p13 p12 p11 p10 p9 0 p7 p6 p5 p4 p3 p2 p1 p0]
+ 
+-        c +=
+-            a0 * b8 + a1 * b7 + a2 * b6 + a3 * b5 + a4 * b4 + a5 * b3 + a6 * b2 + a7 * b1 + a8 * b0;
++        c = sum64!(
++            c,
++            a0 * b8,
++            a1 * b7,
++            a2 * b6,
++            a3 * b5,
++            a4 * b4,
++            a5 * b3,
++            a6 * b2,
++            a7 * b1,
++            a8 * b0
++        );
+         debug_assert!(c <= 0x9000007B80000008u64);
+         // [d 0 0 0 0 0 0 0 0 t9 c t7 t6 t5 t4 t3 t2 t1 t0] = [p17 p16 p15 p14 p13 p12 p11 p10 p9 p8 p7 p6 p5 p4 p3 p2 p1 p0]
+-        d = d32 as u64 + a9 * b9;
++        d = sum64!(d32 as u64, a9 * b9);
+         debug_assert!(d >> 57 == 0);
+         // [d 0 0 0 0 0 0 0 0 t9 c t7 t6 t5 t4 t3 t2 t1 t0] = [p18 p17 p16 p15 p14 p13 p12 p11 p10 p9 p8 p7 p6 p5 p4 p3 p2 p1 p0]
+         let u8 = (d & m) as u32;
+         d >>= 26;
+-        c += u8 as u64 * rr0;
++        c = sum64!(c, u8 as u64 * rr0);
+         debug_assert!(u8 >> 26 == 0);
+         debug_assert!(d >> 31 == 0);
+         let d32 = d as u32;
+@@ -604,24 +682,24 @@ impl FieldElement10x26 {
+ 
+         let r8 = (c & m) as u32;
+         c >>= 26;
+-        c += u8 as u64 * rr1;
++        c = sum64!(c, u8 as u64 * rr1);
+         debug_assert!(r8 >> 26 == 0);
+         debug_assert!(c >> 39 == 0);
+         // [d u8 0 0 0 0 0 0 0 0 t9+c-u8*rr1 r8-u8*rr0 r7 r6 r5 r4 r3 t2 t1 t0] = [p18 p17 p16 p15 p14 p13 p12 p11 p10 p9 p8 p7 p6 p5 p4 p3 p2 p1 p0]
+         // [d 0 0 0 0 0 0 0 0 0 t9+c r8 r7 r6 r5 r4 r3 t2 t1 t0] = [p18 p17 p16 p15 p14 p13 p12 p11 p10 p9 p8 p7 p6 p5 p4 p3 p2 p1 p0]
+-        c += d32 as u64 * rr0 + t9 as u64;
++        c = sum64!(c, d32 as u64 * rr0, t9 as u64);
+         debug_assert!(c >> 45 == 0);
+         // [d 0 0 0 0 0 0 0 0 0 c-d*rr0 r8 r7 r6 r5 r4 r3 t2 t1 t0] = [p18 p17 p16 p15 p14 p13 p12 p11 p10 p9 p8 p7 p6 p5 p4 p3 p2 p1 p0]
+         let r9 = (c & (m >> 4)) as u32;
+         c >>= 22;
+-        c += d * (rr1 << 4);
++        c = sum64!(c, d * (rr1 << 4));
+         debug_assert!(r9 >> 22 == 0);
+         debug_assert!(c >> 46 == 0);
+         // [d 0 0 0 0 0 0 0 0 r9+((c-d*rr1<<4)<<22)-d*rr0 r8 r7 r6 r5 r4 r3 t2 t1 t0] = [p18 p17 p16 p15 p14 p13 p12 p11 p10 p9 p8 p7 p6 p5 p4 p3 p2 p1 p0]
+         // [d 0 0 0 0 0 0 0 -d*rr1 r9+(c<<22)-d*rr0 r8 r7 r6 r5 r4 r3 t2 t1 t0] = [p18 p17 p16 p15 p14 p13 p12 p11 p10 p9 p8 p7 p6 p5 p4 p3 p2 p1 p0]
+         // [r9+(c<<22) r8 r7 r6 r5 r4 r3 t2 t1 t0] = [p18 p17 p16 p15 p14 p13 p12 p11 p10 p9 p8 p7 p6 p5 p4 p3 p2 p1 p0]
+ 
+-        d = c * (rr0 >> 4) + t0 as u64;
++        d = sum64!(c * (rr0 >> 4), t0 as u64);
+         debug_assert!(d >> 56 == 0);
+         // [r9+(c<<22) r8 r7 r6 r5 r4 r3 t2 t1 d-c*rr0>>4] = [p18 p17 p16 p15 p14 p13 p12 p11 p10 p9 p8 p7 p6 p5 p4 p3 p2 p1 p0]
+         let r0 = (d & m) as u32;
+@@ -630,7 +708,7 @@ impl FieldElement10x26 {
+         debug_assert!(d >> 30 == 0);
+         let d32 = d as u32;
+         // [r9+(c<<22) r8 r7 r6 r5 r4 r3 t2 t1+d r0-c*rr0>>4] = [p18 p17 p16 p15 p14 p13 p12 p11 p10 p9 p8 p7 p6 p5 p4 p3 p2 p1 p0]
+-        d = d32 as u64 + c * (rr1 >> 4) + t1 as u64;
++        d = sum64!(d32 as u64, c * (rr1 >> 4), t1 as u64);
+         debug_assert!(d >> 53 == 0);
+         debug_assert!(d <= 0x10000003FFFFBFu64);
+         // [r9+(c<<22) r8 r7 r6 r5 r4 r3 t2 d-c*rr1>>4 r0-c*rr0>>4] = [p18 p17 p16 p15 p14 p13 p12 p11 p10 p9 p8 p7 p6 p5 p4 p3 p2 p1 p0]
+@@ -642,7 +720,7 @@ impl FieldElement10x26 {
+         let d32 = d as u32;
+         debug_assert!(d <= 0x4000000u64);
+         // [r9 r8 r7 r6 r5 r4 r3 t2+d r1 r0] = [p18 p17 p16 p15 p14 p13 p12 p11 p10 p9 p8 p7 p6 p5 p4 p3 p2 p1 p0]
+-        d = d32 as u64 + t2 as u64;
++        d = sum64!(d32 as u64, t2 as u64);
+         debug_assert!(d >> 27 == 0);
+         // [r9 r8 r7 r6 r5 r4 r3 d r1 r0] = [p18 p17 p16 p15 p14 p13 p12 p11 p10 p9 p8 p7 p6 p5 p4 p3 p2 p1 p0]
+         let r2 = d as u32;
+diff --git a/k256-0.13.4/src/arithmetic/mul.rs b/k256-0.13.4/src/arithmetic/mul.rs
+index 6354a7d..c1791ee 100644
+--- a/k256-0.13.4/src/arithmetic/mul.rs
++++ b/k256-0.13.4/src/arithmetic/mul.rs
+@@ -41,6 +41,7 @@
+ compile_error!("`precomputed-tables` feature requires either `critical-section` or `std`");
+ 
+ use crate::arithmetic::{
++    carry32,
+     scalar::{Scalar, WideScalar},
+     ProjectivePoint,
+ };
+@@ -50,7 +51,7 @@ use elliptic_curve::ops::LinearCombinationExt as LinearCombination;
+ use elliptic_curve::{
+     ops::MulByGenerator,
+     scalar::IsHigh,
+-    subtle::{Choice, ConditionallySelectable, ConstantTimeEq},
++    subtle::{Choice, ConditionallySelectable},
+ };
+ 
+ #[cfg(feature = "precomputed-tables")]
+@@ -83,7 +84,9 @@ impl LookupTable {
+         // Get an array element in constant time
+         let mut t = ProjectivePoint::IDENTITY;
+         for j in 1..9 {
+-            let c = (xabs as u8).ct_eq(&(j as u8));
++            // keep-esp32 patch: subtle's u8 `ct_eq` compiles to a branch on
++            // the secret digit on Xtensa; see `carry32`.
++            let c = Choice::from(carry32::eq(xabs as u8 as u32, j as u32) as u8);
+             t.conditional_assign(&self.0[j - 1], c);
+         }
+         // Now t == |x| * p.
+diff --git a/k256-0.13.4/src/arithmetic/scalar/wide32.rs b/k256-0.13.4/src/arithmetic/scalar/wide32.rs
+index 1f5b31f..ca82231 100644
+--- a/k256-0.13.4/src/arithmetic/scalar/wide32.rs
++++ b/k256-0.13.4/src/arithmetic/scalar/wide32.rs
+@@ -1,6 +1,7 @@
+ //! Wide scalar (32-bit limbs)
+ 
+ use super::{Scalar, MODULUS};
++use crate::arithmetic::carry32::add_carry;
+ use crate::ORDER;
+ use elliptic_curve::{
+     bigint::{Limb, U256, U512},
+@@ -374,30 +375,28 @@ impl WideScalar {
+ 
+         // Reduce 258 bits into 256.
+         // r[0..7] = p[0..7] + p[8] * NEG_MODULUS.
+-        let mut c = p0 as u64 + (neg_modulus0 as u64) * (p8 as u64);
+-        let r0 = (c & 0xFFFFFFFFu64) as u32;
+-        c >>= 32;
+-        c += p1 as u64 + (NEG_MODULUS[1] as u64) * (p8 as u64);
+-        let r1 = (c & 0xFFFFFFFFu64) as u32;
+-        c >>= 32;
+-        c += p2 as u64 + (NEG_MODULUS[2] as u64) * (p8 as u64);
+-        let r2 = (c & 0xFFFFFFFFu64) as u32;
+-        c >>= 32;
+-        c += p3 as u64 + (NEG_MODULUS[3] as u64) * (p8 as u64);
+-        let r3 = (c & 0xFFFFFFFFu64) as u32;
+-        c >>= 32;
+-        c += p4 as u64 + p8 as u64;
+-        let r4 = (c & 0xFFFFFFFFu64) as u32;
+-        c >>= 32;
+-        c += p5 as u64;
+-        let r5 = (c & 0xFFFFFFFFu64) as u32;
+-        c >>= 32;
+-        c += p6 as u64;
+-        let r6 = (c & 0xFFFFFFFFu64) as u32;
+-        c >>= 32;
+-        c += p7 as u64;
+-        let r7 = (c & 0xFFFFFFFFu64) as u32;
+-        c >>= 32;
++        // keep-esp32 patch: the same sums on a (c0, c1) accumulator, whose
++        // carries are branch-free, instead of a u64 whose carries are not.
++        let (c0, c1) = muladd_fast(neg_modulus0, p8, p0, 0);
++        let (r0, c0, c1) = (c0, c1, 0);
++        let (c0, c1) = sumadd_fast(p1, c0, c1);
++        let (c0, c1) = muladd_fast(NEG_MODULUS[1], p8, c0, c1);
++        let (r1, c0, c1) = (c0, c1, 0);
++        let (c0, c1) = sumadd_fast(p2, c0, c1);
++        let (c0, c1) = muladd_fast(NEG_MODULUS[2], p8, c0, c1);
++        let (r2, c0, c1) = (c0, c1, 0);
++        let (c0, c1) = sumadd_fast(p3, c0, c1);
++        let (c0, c1) = muladd_fast(NEG_MODULUS[3], p8, c0, c1);
++        let (r3, c0, c1) = (c0, c1, 0);
++        let (c0, c1) = sumadd_fast(p4, c0, c1);
++        let (c0, c1) = sumadd_fast(p8, c0, c1);
++        let (r4, c0, c1) = (c0, c1, 0);
++        let (c0, c1) = sumadd_fast(p5, c0, c1);
++        let (r5, c0, c1) = (c0, c1, 0);
++        let (c0, c1) = sumadd_fast(p6, c0, c1);
++        let (r6, c0, c1) = (c0, c1, 0);
++        let (c0, c1) = sumadd_fast(p7, c0, c1);
++        let (r7, c) = (c0, c1);
+ 
+         // Final reduction of r.
+         let r = U256::from([r0, r1, r2, r3, r4, r5, r6, r7]);
+@@ -419,16 +418,16 @@ impl WideScalar {
+ 
+ /// Add a to the number defined by (c0,c1,c2). c2 must never overflow.
+ fn sumadd(a: u32, c0: u32, c1: u32, c2: u32) -> (u32, u32, u32) {
+-    let (new_c0, carry0) = c0.overflowing_add(a);
+-    let (new_c1, carry1) = c1.overflowing_add(carry0 as u32);
+-    let new_c2 = c2 + (carry1 as u32);
++    let (new_c0, carry0) = add_carry(c0, a);
++    let (new_c1, carry1) = add_carry(c1, carry0);
++    let new_c2 = c2 + carry1;
+     (new_c0, new_c1, new_c2)
+ }
+ 
+ /// Add a to the number defined by (c0,c1). c1 must never overflow.
+ fn sumadd_fast(a: u32, c0: u32, c1: u32) -> (u32, u32) {
+-    let (new_c0, carry0) = c0.overflowing_add(a);
+-    let new_c1 = c1 + (carry0 as u32);
++    let (new_c0, carry0) = add_carry(c0, a);
++    let new_c1 = c1 + carry0;
+     (new_c0, new_c1)
+ }
+ 
+@@ -438,10 +437,10 @@ fn muladd(a: u32, b: u32, c0: u32, c1: u32, c2: u32) -> (u32, u32, u32) {
+     let th = (t >> 32) as u32; // at most 0xFFFFFFFFFFFFFFFE
+     let tl = t as u32;
+ 
+-    let (new_c0, carry0) = c0.overflowing_add(tl);
+-    let new_th = th.wrapping_add(carry0 as u32); // at most 0xFFFFFFFFFFFFFFFF
+-    let (new_c1, carry1) = c1.overflowing_add(new_th);
+-    let new_c2 = c2 + (carry1 as u32);
++    let (new_c0, carry0) = add_carry(c0, tl);
++    let new_th = th.wrapping_add(carry0); // at most 0xFFFFFFFFFFFFFFFF
++    let (new_c1, carry1) = add_carry(c1, new_th);
++    let new_c2 = c2 + carry1;
+ 
+     (new_c0, new_c1, new_c2)
+ }
+@@ -452,8 +451,8 @@ fn muladd_fast(a: u32, b: u32, c0: u32, c1: u32) -> (u32, u32) {
+     let th = (t >> 32) as u32; // at most 0xFFFFFFFFFFFFFFFE
+     let tl = t as u32;
+ 
+-    let (new_c0, carry0) = c0.overflowing_add(tl);
+-    let new_th = th.wrapping_add(carry0 as u32); // at most 0xFFFFFFFFFFFFFFFF
++    let (new_c0, carry0) = add_carry(c0, tl);
++    let new_th = th.wrapping_add(carry0); // at most 0xFFFFFFFFFFFFFFFF
+     let new_c1 = c1 + new_th;
+ 
+     (new_c0, new_c1)
+diff --git a/k256-0.13.4/src/arithmetic.rs b/k256-0.13.4/src/arithmetic.rs
+index b6ba567..8db6c54 100644
+--- a/k256-0.13.4/src/arithmetic.rs
++++ b/k256-0.13.4/src/arithmetic.rs
+@@ -1,6 +1,7 @@
+ //! A pure-Rust implementation of group operations on secp256k1.
+ 
+ pub(crate) mod affine;
++mod carry32;
+ mod field;
+ #[cfg(feature = "hash2curve")]
+ mod hash2curve;
