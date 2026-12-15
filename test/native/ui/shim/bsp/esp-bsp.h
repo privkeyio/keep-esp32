@@ -15,8 +15,11 @@ typedef struct {
     int task_affinity;
 } lvgl_port_cfg_t;
 
+// clang-format off
+// clang-format releases disagree on how to lay out a brace-list macro body.
 #define ESP_LVGL_PORT_INIT_CONFIG() \
     { .task_affinity = -1 }
+// clang-format on
 
 typedef struct {
     lvgl_port_cfg_t lvgl_port_cfg;
