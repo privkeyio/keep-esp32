@@ -276,7 +276,11 @@ ui_call_t *ui_call_start(void *(*fn)(void *), void *arg) {
     }
     call->fn = fn;
     call->arg = arg;
-    pthread_create(&call->thread, NULL, call_main, call);
+    int rc = pthread_create(&call->thread, NULL, call_main, call);
+    if (rc != 0) {
+        fprintf(stderr, "ui_call_start: pthread_create: %s\n", strerror(rc));
+        abort();
+    }
     return call;
 }
 
