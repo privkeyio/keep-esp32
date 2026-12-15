@@ -176,3 +176,18 @@ path = "Dockerfile*"
 precedence = "aggregate"
 SPDX-FileCopyrightText = "© 2026 PrivKey LLC"
 SPDX-License-Identifier = "MIT"
+
+# Upstream crates vendored as-is plus vendor/branch-free-carry.patch; they are
+# RustCrypto's, not ours. Must stay after "components/**": the last match wins.
+[[annotations]]
+path = ["components/frost_tr/rust/vendor/crypto-bigint-0.5.5/**", "components/frost_tr/rust/vendor/k256-0.13.4/**"]
+precedence = "override"
+SPDX-FileCopyrightText = "RustCrypto Developers"
+SPDX-License-Identifier = "Apache-2.0 OR MIT"
+
+# Google's Project Wycheproof test vectors, packed by RustCrypto.
+[[annotations]]
+path = "components/frost_tr/rust/vendor/k256-0.13.4/src/test_vectors/data/wycheproof.blb"
+precedence = "override"
+SPDX-FileCopyrightText = ["Google LLC", "RustCrypto Developers"]
+SPDX-License-Identifier = "Apache-2.0"

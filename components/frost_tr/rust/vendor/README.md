@@ -107,6 +107,17 @@ multiplication, `UintRef`, `BoxedMontyForm`); none of those are reachable from
 the `ftr_*` exports, but nothing re-checks that automatically. Re-read the
 advisory list for both crates when touching this directory.
 
+So that this acceptance covers only the reviewed code,
+`scripts/check-vendored-crates.py` (run in CI next to cargo-deny, with its
+self-test `scripts/test-vendored-crates.sh`) fails if this directory holds any
+crate or version other than the two above, if `Cargo.lock` resolves either
+crate to anything but the path copy (another version, a registry copy beside
+it, or a `[[patch.unused]]`), or if either tree differs from the crates.io
+`.crate` (SHA-256 above) with `branch-free-carry.patch` applied. Moving to a
+new version means re-reviewing the patch, re-running `check-ct-branches.py`,
+re-assessing the advisories, and updating the pins in that script and the
+table above.
+
 ## When to remove
 
 Remove this directory and the `[patch.crates-io]` section when frost moves to
