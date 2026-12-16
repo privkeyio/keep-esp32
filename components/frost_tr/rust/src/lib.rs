@@ -524,8 +524,12 @@ mod tests {
     /// One full round: participant `dev` signs through the C interface, the
     /// other `signers` with frost-secp256k1-tr directly, as keep would.
     fn round(g: &Group, dev: u16, signers: &[u16], msg: &[u8; 32]) {
-        let kp = g.kps[&id(dev)].serialize().unwrap();
-        let (mut dev_nonces, dev_commitments) = device_commit(&kp);
+        round_from(g, dev, &g.kps[&id(dev)].serialize().unwrap(), signers, msg);
+    }
+
+    /// As `round`, with the device holding the key package bytes `kp`.
+    fn round_from(g: &Group, dev: u16, kp: &[u8], signers: &[u16], msg: &[u8; 32]) {
+        let (mut dev_nonces, dev_commitments) = device_commit(kp);
         let mut nonces = BTreeMap::new();
         let mut commitments = BTreeMap::from([(id(dev), dev_commitments)]);
         for &i in signers.iter().filter(|&&i| i != dev) {
@@ -535,7 +539,7 @@ mod tests {
         }
         let package = SigningPackage::new(commitments, msg);
         let sp = package.serialize().unwrap();
-        let share = device_sign(&kp, &mut dev_nonces, &sp, msg).unwrap();
+        let share = device_sign(kp, &mut dev_nonces, &sp, msg).unwrap();
         assert_eq!(dev_nonces, [0u8; 64]);
         let mut shares = BTreeMap::from([(id(dev), frost::round2::SignatureShare::deserialize(&share).unwrap())]);
         for (i, n) in &nonces {
@@ -734,18 +738,22 @@ mod tests {
         let _g = with_rng();
         for odd in [false, true] {
             let g = group(3, 5, odd);
+            let mut device = Vec::new();
             for kp in g.kps.values() {
                 let (rebuilt, n) = from_legacy(&legacy(kp, 5, true)).unwrap();
                 assert_eq!(rebuilt, kp.serialize().unwrap());
                 assert_eq!(n, 5);
+                if identifier_u16(kp) == 4 {
+                    device = rebuilt;
+                }
             }
-            round(&g, 4, &[1, 4, 5], &[0x67; 32]);
+            round_from(&g, 4, &device, &[1, 4, 5], &[0x67; 32]);
         }
         let g = group(2, 3, false);
         let kp = &g.kps[&id(3)];
         let (rebuilt, n) = from_legacy(&legacy(kp, 3, false)).unwrap();
-        assert_eq!((rebuilt, n), (kp.serialize().unwrap(), 3), "102-byte form means min_signers 2");
-        round(&g, 3, &[2, 3], &[0x66; 32]);
+        assert_eq!((&rebuilt, n), (&kp.serialize().unwrap(), 3), "102-byte form means min_signers 2");
+        round_from(&g, 3, &rebuilt, &[2, 3], &[0x66; 32]);
     }
 
     #[test]
