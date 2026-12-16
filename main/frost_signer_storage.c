@@ -45,9 +45,14 @@ int share_payload_decode(const uint8_t *payload, size_t len, share_key_t *out) {
 
 int share_raw_load(const char *group, uint8_t out[STORAGE_SHARE_LEN], size_t *out_len) {
     char hex[STORAGE_SHARE_LEN * 2 + 1];
-    if (!group || !out || !out_len || storage_load_share(group, hex, sizeof(hex)) != 0) {
+    int ret = (group && out && out_len) ? storage_load_share(group, hex, sizeof(hex))
+                                        : STORAGE_ERR_NOT_FOUND;
+    if (ret != STORAGE_OK) {
         secure_memzero(hex, sizeof(hex));
-        return SHARE_KEY_ERR_NOT_FOUND;
+        return ret == STORAGE_ERR_DECRYPT        ? SHARE_KEY_ERR_DAMAGED
+               : ret == STORAGE_ERR_INVALID_DATA ? SHARE_KEY_ERR_DECODE
+               : ret == STORAGE_ERR_NOT_FOUND    ? SHARE_KEY_ERR_NOT_FOUND
+                                                 : ret;
     }
     int len = hex_to_bytes(hex, out, STORAGE_SHARE_LEN);
     secure_memzero(hex, sizeof(hex));

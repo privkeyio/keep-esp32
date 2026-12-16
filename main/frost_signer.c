@@ -224,7 +224,10 @@ static int load_key(const char *group, share_key_t *key, ftr_key_info_t *info,
         PROTOCOL_ERROR(resp, resp->id, PROTOCOL_ERR_SHARE,
                        "Share predates protocol 2 and was not migrated; unlock, or delete and "
                        "import it again");
-    } else if (ret == LOAD_KEY_INVALID) {
+    } else if (ret == SHARE_KEY_ERR_DAMAGED) {
+        PROTOCOL_ERROR(resp, resp->id, PROTOCOL_ERR_SHARE,
+                       "Share cannot be decrypted with this PIN");
+    } else if (ret == LOAD_KEY_INVALID || ret == SHARE_KEY_ERR_DECODE) {
         PROTOCOL_ERROR(resp, resp->id, PROTOCOL_ERR_SHARE, "Stored share is invalid");
     } else if (ret != SHARE_KEY_OK) {
         PROTOCOL_ERROR(resp, resp->id, PROTOCOL_ERR_SHARE, "Share not found");
@@ -403,57 +406,105 @@ void frost_import_share(const char *group, const char *key_package_hex, uint16_t
     protocol_success(resp, resp->id, result);
 }
 
+/* Reads `group`'s stored share for migration. SHARE_KEY_ERR_LEGACY with `raw` filled when
+ * it needs rebuilding; SHARE_KEY_OK when there is nothing to do or it has been counted as
+ * unmigratable; otherwise the storage code of a read worth retrying. */
+static int migrate_probe(const char *group, uint8_t raw[STORAGE_SHARE_LEN], size_t *raw_len,
+                         int *unmigratable) {
+    share_key_t probe;
+    int ret = share_raw_load(group, raw, raw_len);
+    if (ret == SHARE_KEY_OK) {
+        ret = share_payload_decode(raw, *raw_len, &probe);
+    }
+    secure_memzero(&probe, sizeof(probe));
+    if (ret == SHARE_KEY_ERR_LEGACY) {
+        return ret;
+    }
+    secure_memzero(raw, STORAGE_SHARE_LEN);
+    if (ret == SHARE_KEY_ERR_DAMAGED) {
+        /* Earlier firmware did not check the PIN, so this may be a share stored under
+         * another one. Either way it reads the same next time; it stays put. */
+        (*unmigratable)++;
+        FROST_LOGW(TAG, "Share for group %s cannot be decrypted with this PIN", group);
+        return SHARE_KEY_OK;
+    }
+    if (ret == SHARE_KEY_ERR_DECODE || ret == SHARE_KEY_ERR_NOT_FOUND) {
+        /* NOT_FOUND here is a listed slot no load matches by name: also permanent. */
+        (*unmigratable)++;
+        FROST_LOGW(TAG, "Share for group %s cannot be read as a share (%d)", group, ret);
+        return SHARE_KEY_OK;
+    }
+    if (ret != SHARE_KEY_OK) {
+        ESP_LOGE(TAG, "Could not read a share to migrate (storage %d); retrying at next unlock",
+                 ret);
+    }
+    return ret;
+}
+
+static int migrate_legacy(const char *group, const uint8_t *raw, size_t raw_len, int *migrated,
+                          int *unmigratable) {
+    share_key_t key = {0};
+    uint8_t kp[FTR_KEY_PACKAGE_MAX];
+    legacy_job_t job = {.legacy = raw,
+                        .legacy_len = raw_len,
+                        .kp = kp,
+                        .kp_len = &key.key_package_len,
+                        .participants = &key.participants};
+    int ret = ftr_task_run(legacy_job, &job);
+    if (ret == FTR_OK && key.key_package_len > sizeof(key.key_package)) {
+        ret = FTR_E_LENGTH;
+    }
+    if (ret == FTR_OK) {
+        memcpy(key.key_package, kp, key.key_package_len);
+        ret = share_key_save(group, &key);
+        if (ret == STORAGE_OK) {
+            (*migrated)++;
+            FROST_LOGI(TAG, "Migrated share for group %s to protocol 2", group);
+        } else {
+            ESP_LOGE(TAG, "Could not store migrated share for group %s: %d", group, ret);
+        }
+    } else if (ret == FTR_E_LENGTH || ret == FTR_E_DESERIALIZE || ret == FTR_E_NONCANONICAL ||
+               ret == FTR_E_SHARE_MISMATCH || ret == FTR_E_IDENTIFIER || ret == FTR_E_THRESHOLD) {
+        /* Left as it is: only an explicit delete_share removes a share. */
+        (*unmigratable)++;
+        FROST_LOGW(TAG, "Share for group %s cannot be rebuilt as a key package (%d)", group, ret);
+        ret = 0;
+    } else {
+        ESP_LOGE(TAG, "Could not migrate share for group %s: %d", group, ret);
+    }
+    secure_memzero(kp, sizeof(kp));
+    secure_memzero(&key, sizeof(key));
+    return ret;
+}
+
 int frost_signer_migrate_shares(int *migrated, int *unmigratable) {
+    KEEP_ASSERT(migrated != NULL);
+    KEEP_ASSERT(unmigratable != NULL);
     *migrated = 0;
     *unmigratable = 0;
     char groups[STORAGE_MAX_SHARES][STORAGE_GROUP_LEN + 1];
-    int count = storage_list_shares(groups, STORAGE_MAX_SHARES);
+    bool read_failed = false;
+    int count = storage_list_shares_ex(groups, STORAGE_MAX_SHARES, &read_failed);
     if (count < 0) {
         return count;
     }
     int status = 0;
+    /* A slot that could not be read may hold a share the list does not show. */
+    if (read_failed) {
+        ESP_LOGE(TAG, "Could not read a share slot to migrate; retrying at next unlock");
+        status = STORAGE_ERR_IO;
+    }
     for (int i = 0; i < count; i++) {
         uint8_t raw[STORAGE_SHARE_LEN];
         size_t raw_len = 0;
-        share_key_t probe;
-        if (share_raw_load(groups[i], raw, &raw_len) != SHARE_KEY_OK ||
-            share_payload_decode(raw, raw_len, &probe) != SHARE_KEY_ERR_LEGACY) {
-            secure_memzero(raw, sizeof(raw));
-            secure_memzero(&probe, sizeof(probe));
-            continue;
+        int ret = migrate_probe(groups[i], raw, &raw_len, unmigratable);
+        if (ret == SHARE_KEY_ERR_LEGACY) {
+            ret = migrate_legacy(groups[i], raw, raw_len, migrated, unmigratable);
         }
-        share_key_t key = {0};
-        uint8_t kp[FTR_KEY_PACKAGE_MAX];
-        legacy_job_t job = {.legacy = raw,
-                            .legacy_len = raw_len,
-                            .kp = kp,
-                            .kp_len = &key.key_package_len,
-                            .participants = &key.participants};
-        int ret = ftr_task_run(legacy_job, &job);
         secure_memzero(raw, sizeof(raw));
-        if (ret == FTR_OK && key.key_package_len <= sizeof(key.key_package)) {
-            memcpy(key.key_package, kp, key.key_package_len);
-            ret = share_key_save(groups[i], &key);
-            if (ret == STORAGE_OK) {
-                (*migrated)++;
-                FROST_LOGI(TAG, "Migrated share for group %s to protocol 2", groups[i]);
-            } else {
-                status = ret;
-                ESP_LOGE(TAG, "Could not store migrated share for group %s: %d", groups[i], ret);
-            }
-        } else if (ret == FTR_E_LENGTH || ret == FTR_E_DESERIALIZE || ret == FTR_E_NONCANONICAL ||
-                   ret == FTR_E_SHARE_MISMATCH || ret == FTR_E_IDENTIFIER ||
-                   ret == FTR_E_THRESHOLD) {
-            /* Left as it is: only an explicit delete_share removes a share. */
-            (*unmigratable)++;
-            FROST_LOGW(TAG, "Share for group %s cannot be rebuilt as a key package (%d)", groups[i],
-                       ret);
-        } else {
+        if (ret != 0) {
             status = ret;
-            ESP_LOGE(TAG, "Could not migrate share for group %s: %d", groups[i], ret);
         }
-        secure_memzero(kp, sizeof(kp));
-        secure_memzero(&key, sizeof(key));
     }
     return status;
 }

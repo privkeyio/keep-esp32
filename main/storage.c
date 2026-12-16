@@ -667,11 +667,16 @@ int storage_load_share(const char *group, char *share_hex, size_t len) {
     char padded_group[STORAGE_GROUP_LEN + 1];
     storage_pad_group_name(padded_group, group);
 
+    bool read_failed = false;
     for (int i = 0; i < MAX_SHARES; i++) {
         share_slot_t slot;
         esp_err_t err = esp_partition_read(storage_partition, (size_t)i * STORAGE_SHARE_SLOT_SIZE,
                                            &slot, sizeof(slot));
-        if (err != ESP_OK || !slot_is_valid(&slot)) {
+        if (err != ESP_OK) {
+            read_failed = true;
+            continue;
+        }
+        if (!slot_is_valid(&slot)) {
             continue;
         }
 
@@ -704,7 +709,7 @@ int storage_load_share(const char *group, char *share_hex, size_t len) {
         return STORAGE_OK;
     }
 
-    return STORAGE_ERR_NOT_FOUND;
+    return read_failed ? STORAGE_ERR_IO : STORAGE_ERR_NOT_FOUND;
 }
 
 int storage_delete_share(const char *group) {
@@ -768,6 +773,14 @@ _Static_assert(sizeof(share_slot_t) == STORAGE_SHARE_SLOT_SIZE,
                "share_slot_t must equal STORAGE_SHARE_SLOT_SIZE");
 
 int storage_list_shares(char groups[][STORAGE_GROUP_LEN + 1], int max_groups) {
+    return storage_list_shares_ex(groups, max_groups, NULL);
+}
+
+int storage_list_shares_ex(char groups[][STORAGE_GROUP_LEN + 1], int max_groups,
+                           bool *read_failed) {
+    if (read_failed) {
+        *read_failed = false;
+    }
     if (!initialized) {
         return -1;
     }
@@ -777,7 +790,13 @@ int storage_list_shares(char groups[][STORAGE_GROUP_LEN + 1], int max_groups) {
         share_slot_t slot;
         esp_err_t err = esp_partition_read(storage_partition, (size_t)i * STORAGE_SHARE_SLOT_SIZE,
                                            &slot, sizeof(slot));
-        if (err != ESP_OK || !slot_is_valid(&slot)) {
+        if (err != ESP_OK) {
+            if (read_failed) {
+                *read_failed = true;
+            }
+            continue;
+        }
+        if (!slot_is_valid(&slot)) {
             continue;
         }
         null_terminate_group(&slot);

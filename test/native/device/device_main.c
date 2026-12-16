@@ -31,6 +31,8 @@ static struct {
     char group[STORAGE_GROUP_LEN + 1];
     char share_hex[STORAGE_SHARE_LEN * 2 + 1];
     bool used;
+    int load_error;
+    bool unlisted; /* its slot read fails while listing, as storage.c reports it */
 } shares[STORAGE_MAX_SHARES];
 
 int storage_save_share(const char *group, const char *share_hex) {
@@ -43,6 +45,7 @@ int storage_save_share(const char *group, const char *share_hex) {
             shares[i].used = true;
             strcpy(shares[i].group, group);
             strcpy(shares[i].share_hex, share_hex);
+            shares[i].load_error = STORAGE_OK;
             return STORAGE_OK;
         }
     }
@@ -52,6 +55,9 @@ int storage_save_share(const char *group, const char *share_hex) {
 int storage_load_share(const char *group, char *share_hex, size_t len) {
     for (int i = 0; i < STORAGE_MAX_SHARES; i++) {
         if (shares[i].used && strcmp(shares[i].group, group) == 0) {
+            if (shares[i].load_error != STORAGE_OK) {
+                return shares[i].load_error;
+            }
             if (strlen(shares[i].share_hex) >= len) {
                 return -1;
             }
@@ -75,11 +81,22 @@ int storage_delete_share(const char *group) {
 int storage_list_shares(char groups[][STORAGE_GROUP_LEN + 1], int max_groups) {
     int n = 0;
     for (int i = 0; i < STORAGE_MAX_SHARES && n < max_groups; i++) {
-        if (shares[i].used) {
+        if (shares[i].used && !shares[i].unlisted) {
             strcpy(groups[n++], shares[i].group);
         }
     }
     return n;
+}
+
+int storage_list_shares_ex(char groups[][STORAGE_GROUP_LEN + 1], int max_groups,
+                           bool *read_failed) {
+    if (read_failed) {
+        *read_failed = false;
+        for (int i = 0; i < STORAGE_MAX_SHARES; i++) {
+            *read_failed = *read_failed || (shares[i].used && shares[i].unlisted);
+        }
+    }
+    return storage_list_shares(groups, max_groups);
 }
 
 bool storage_has_share(const char *group) {
@@ -322,6 +339,35 @@ static void handle_test_method(const char *line, int id, rpc_response_t *resp) {
             protocol_success(resp, id, result);
         } else {
             protocol_error(resp, id, PROTOCOL_ERR_SHARE, "Share not found");
+        }
+    } else if (strcmp(m, "test_fail_share_load") == 0 && params) {
+        /* "damaged": the slot fails authentication as storage.c reports it; "missing": listed
+         * but no load matches its name; "unreadable": a read that may succeed next time;
+         * "unlisted": its slot cannot be read while listing; "none" clears any of them. */
+        cJSON *group = cJSON_GetObjectItem(params, "group");
+        cJSON *kind = cJSON_GetObjectItem(params, "kind");
+        int code = -1;
+        if (cJSON_IsString(kind)) {
+            code = strcmp(kind->valuestring, "damaged") == 0      ? STORAGE_ERR_DECRYPT
+                   : strcmp(kind->valuestring, "missing") == 0    ? STORAGE_ERR_NOT_FOUND
+                   : strcmp(kind->valuestring, "unreadable") == 0 ? STORAGE_ERR_IO
+                   : strcmp(kind->valuestring, "unlisted") == 0   ? STORAGE_ERR_IO
+                   : strcmp(kind->valuestring, "none") == 0       ? STORAGE_OK
+                                                                  : -1;
+        }
+        bool unlisted = cJSON_IsString(kind) && strcmp(kind->valuestring, "unlisted") == 0;
+        int slot = -1;
+        for (int i = 0; cJSON_IsString(group) && i < STORAGE_MAX_SHARES; i++) {
+            if (shares[i].used && strcmp(shares[i].group, group->valuestring) == 0) {
+                slot = i;
+            }
+        }
+        if (slot >= 0 && code != -1) {
+            shares[slot].load_error = code;
+            shares[slot].unlisted = unlisted;
+            protocol_success(resp, id, "{\"ok\":true}");
+        } else {
+            protocol_error(resp, id, PROTOCOL_ERR_PARAMS, "bad group or kind");
         }
     } else if (strcmp(m, "test_migrate_shares") == 0) {
         /* What unlock runs on the device. */
