@@ -11,7 +11,7 @@
 
 [package]
 edition = "2021"
-rust-version = "1.65"
+rust-version = "1.86"
 name = "crypto-bigint"
 version = "0.5.5"
 authors = ["RustCrypto Developers"]

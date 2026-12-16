@@ -255,7 +255,13 @@ pub fn open(kp: &KeyPackage, sender: &[u8; 32], payload: &[u8], out: &mut [u8]) 
     let conversation = conversation_key(&transport_secret(kp)?, sender)?;
     let keys = MessageKeys::new(&conversation, &nonce)?;
     let (body, tag) = raw[33..].split_at_mut(len - 33 - 32);
-    keys.mac(&nonce, body).verify_slice(tag).map_err(|_| E_DECRYPT)?;
+    // Not `verify_slice`: subtle's per-byte `ct_eq` compiles to a branch on
+    // Xtensa, so its timing would tell how many tag bytes match.
+    let expected = keys.mac(&nonce, body).finalize().into_bytes();
+    let diff = expected.iter().zip(tag.iter()).fold(0u8, |acc, (a, b)| acc | (a ^ b));
+    if expected.len() != tag.len() || core::hint::black_box(diff) != 0 {
+        return Err(E_DECRYPT);
+    }
     keys.cipher().apply_keystream(body);
     let plain_len = u16::from_be_bytes([body[0], body[1]]) as usize;
     if plain_len == 0 || plain_len > MAX_PLAINTEXT || body.len() != 2 + padded_len(plain_len) {

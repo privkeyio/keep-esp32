@@ -79,12 +79,14 @@ cargo +esp build --release --locked \
     --manifest-path "$CRATE/Cargo.toml" \
     --target-dir "$TARGET_DIR"
 
-mkdir -p "$OUT"
-cp "$TARGET_DIR/$TARGET/release/libfrost_tr.a" "$OUT/libfrost_tr.a"
-sha256sum "$OUT/libfrost_tr.a"
-
+BUILT="$TARGET_DIR/$TARGET/release/libfrost_tr.a"
 if [ "$MODE" = build ]; then
     # The device archive must not branch on secrets in its field and scalar
-    # arithmetic (components/frost_tr/rust/vendor/README.md).
-    python3 -I "$ROOT/scripts/check-ct-branches.py" "$OUT/libfrost_tr.a"
+    # arithmetic (components/frost_tr/rust/vendor/README.md). Checked where
+    # cargo left it, so a failing archive never reaches lib/.
+    python3 -I "$ROOT/scripts/check-ct-branches.py" "$BUILT"
 fi
+
+mkdir -p "$OUT"
+cp "$BUILT" "$OUT/libfrost_tr.a"
+sha256sum "$OUT/libfrost_tr.a"

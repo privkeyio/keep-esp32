@@ -17,15 +17,24 @@ from silently covering anything else:
      registry copy beside it, no [[patch.unused]].
   3. Each vendored tree equals the crates.io .crate (SHA-256 pinned below and
      in vendor/README.md) with branch-free-carry.patch applied, so no edit can
-     land outside the reviewed patch.
+     land outside the reviewed patch. vendor/ holds only regular files and
+     directories (no symlinks), and no .cargo/config(.toml) between the crate
+     and the repository root can redirect the build to other sources.
+  4. No RustSec advisory affects the pinned versions except those in
+     ACCEPTED, read from a fresh clone of the advisory database (or
+     --advisory-db DIR). The scheduled Dependency Pins workflow runs this too,
+     so a new advisory surfaces without a code change.
 
-Needs network access to static.crates.io. Stdlib only. Run as
+Needs network access to static.crates.io and github.com. Stdlib only. Run as
 
-    python3 -I scripts/check-vendored-crates.py [components/frost_tr/rust]
+    python3 -I scripts/check-vendored-crates.py [components/frost_tr/rust] [--advisory-db DIR]
 """
 
+import argparse
 import hashlib
 import os
+import re
+import stat
 import subprocess
 import sys
 import tarfile
@@ -39,6 +48,18 @@ PINNED = {
 }
 OWN_FILES = {"README.md", "branch-free-carry.patch"}
 PATCH = "branch-free-carry.patch"
+TIMEOUT = 300
+ADVISORY_DB = "https://github.com/rustsec/advisory-db.git"
+
+# Advisories assessed and accepted for the pinned versions; see vendor/README.md.
+ACCEPTED = {
+    # Timing variability in crypto-bigint's subtraction, zero counting,
+    # division, Montgomery multiplication, UintRef and BoxedMontyForm. The
+    # subtraction and zero tests that frost_tr reaches are what
+    # branch-free-carry.patch rewrites (held by check-ct-branches.py); the
+    # rest is not reachable from the ftr_* exports.
+    "RUSTSEC-2026-0387": "crypto-bigint",
+}
 
 WHAT_TO_DO = """\
 The vendored crypto-bigint/k256 are not the reviewed ones. cargo-deny cannot
@@ -46,8 +67,9 @@ see path crates, so nothing else will flag this. If the change is intentional:
   1. Re-review branch-free-carry.patch against the new upstream source and
      regenerate the vendored trees from it (vendor/README.md).
   2. Rebuild libfrost_tr.a and run scripts/check-ct-branches.py on it.
-  3. Re-assess the RustSec advisories for the new versions by hand
-     (RUSTSEC-2026-0387 was accepted for crypto-bigint 0.5.5 only).
+  3. Re-assess the RustSec advisories for the new versions, and update
+     ACCEPTED (RUSTSEC-2026-0387 was accepted for crypto-bigint 0.5.5 only).
+     A new advisory against the pinned versions needs the same assessment.
   4. Update PINNED in scripts/check-vendored-crates.py and the README table."""
 
 
@@ -82,6 +104,14 @@ def check_vendor_dir(vendor, errors):
             errors.append(f"vendor/{name}-{version}/Cargo.toml: declares "
                           f"{pkg.get('name')} {pkg.get('version')}, expected {name} {version}")
 
+    for top, dirs, files in os.walk(vendor):
+        for entry in dirs + files:
+            path = os.path.join(top, entry)
+            mode = os.lstat(path).st_mode
+            if not (stat.S_ISDIR(mode) or stat.S_ISREG(mode)):
+                errors.append(f"vendor/{os.path.relpath(path, vendor)}: not a regular file or directory "
+                              "(symlink, device or fifo)")
+
     readme = os.path.join(vendor, "README.md")
     try:
         with open(readme, encoding="utf-8") as f:
@@ -101,6 +131,23 @@ def check_manifest(rust_dir, errors):
     want = {n: {"path": f"vendor/{n}-{v}"} for n, (v, _) in PINNED.items()}
     if set(patches) != {"crates-io"} or patches["crates-io"] != want:
         errors.append(f"Cargo.toml: [patch] must be exactly [patch.crates-io] {want}, found {patches}")
+
+
+def check_cargo_config(rust_dir, errors):
+    """Cargo reads .cargo/config(.toml) from the working directory and every
+    parent; a `paths` override or [patch] there would swap the vendored
+    sources without touching Cargo.toml or Cargo.lock. The builds run cargo
+    from the crate or the repository root, so none may sit in between."""
+    d = os.path.abspath(rust_dir)
+    while True:
+        for name in ("config", "config.toml"):
+            path = os.path.join(d, ".cargo", name)
+            if os.path.lexists(path):
+                errors.append(f"{path}: cargo configuration in the source tree; it can override "
+                              "where the vendored crates come from")
+        if os.path.lexists(os.path.join(d, ".git")) or os.path.dirname(d) == d:
+            return
+        d = os.path.dirname(d)
 
 
 def check_lock(rust_dir, errors):
@@ -162,7 +209,7 @@ def check_upstream(vendor, errors):
         r = subprocess.run(
             ["patch", "-p1", "--batch", "--forward", "--fuzz=0", "--no-backup-if-mismatch",
              "-d", tree, "-i", os.path.abspath(os.path.join(vendor, PATCH))],
-            capture_output=True, text=True)
+            capture_output=True, text=True, timeout=TIMEOUT)
         if r.returncode != 0:
             errors.append(f"vendor/{PATCH} does not apply cleanly to upstream:\n"
                           + (r.stdout + r.stderr).rstrip())
@@ -170,8 +217,8 @@ def check_upstream(vendor, errors):
 
         for name, (version, _) in PINNED.items():
             d = f"{name}-{version}"
-            r = subprocess.run(["diff", "-r", os.path.join(tree, d), os.path.join(vendor, d)],
-                               capture_output=True, text=True)
+            r = subprocess.run(["diff", "-r", "--no-dereference", os.path.join(tree, d), os.path.join(vendor, d)],
+                               capture_output=True, text=True, timeout=TIMEOUT)
             if r.returncode != 0:
                 out = (r.stdout + r.stderr).replace(tree + "/", "upstream+patch/")
                 lines = out.rstrip().splitlines()
@@ -180,21 +227,143 @@ def check_upstream(vendor, errors):
                 errors.append(f"vendor/{d} differs from upstream + {PATCH}:\n" + "\n".join(lines))
 
 
+def parse_version(text):
+    m = re.fullmatch(r"(\d+)(?:\.(\d+))?(?:\.(\d+))?(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?", text.strip())
+    if not m:
+        raise ValueError(f"bad version {text!r}")
+    parts = [int(x) if x is not None else None for x in m.groups()[:3]]
+    return parts, m.group(4)
+
+
+def key(parts, pre):
+    # A pre-release sorts before its release; compares numeric parts only
+    # otherwise, which is enough for the plain versions pinned here.
+    return tuple(p or 0 for p in parts) + ((0, pre) if pre else (1, ""),)
+
+
+def matches(version, requirement):
+    """Cargo semver requirement (as RustSec writes them) against `version`,
+    with Cargo's meaning for partial versions (`>0.5` is `>=0.6.0`,
+    `<=0.5` is `<0.6.0`, `=0.5` and `~0.5` are `>=0.5.0, <0.6.0`)."""
+    v = key(*parse_version(version))
+    for comparator in requirement.split(","):
+        m = re.fullmatch(r"\s*(>=|<=|>|<|=|\^|~)?\s*(\S+)\s*", comparator)
+        if not m:
+            raise ValueError(f"bad requirement {requirement!r}")
+        op = m.group(1) or "^"
+        parts, pre = parse_version(m.group(2))
+        major, minor, patch = parts
+        low = key(parts, pre)
+        # The first version past everything X.* matches, for a partial X.
+        past = [major + 1, 0, 0] if minor is None else [major, minor + 1, 0] if patch is None else None
+        if op == ">=":
+            ok = v >= low
+        elif op == "<":
+            ok = v < low
+        elif op == ">":
+            ok = v >= key(past, None) if past else v > low
+        elif op == "<=":
+            ok = v < key(past, "0") if past else v <= low
+        elif op == "=":
+            ok = low <= v < key(past, "0") if past else v == low
+        else:
+            if op == "~":
+                bump = past or [major, minor + 1, 0]
+            elif minor is None or major > 0:
+                bump = [major + 1, 0, 0]
+            elif patch is None or minor > 0:
+                bump = [0, minor + 1, 0]
+            else:
+                bump = [0, 0, patch + 1]
+            ok = low <= v < key(bump, "0")
+        if not ok:
+            return False
+    return True
+
+
+def advisories(db, name, errors):
+    """Yields (id, front matter) for each advisory of crate `name` in `db`."""
+    if not os.path.isdir(os.path.join(db, "crates")):
+        errors.append(f"{db}: not a RustSec advisory database (no crates/)")
+        return
+    folder = os.path.join(db, "crates", name)
+    if not os.path.isdir(folder):
+        return
+    for entry in sorted(os.listdir(folder)):
+        if not entry.endswith(".md"):
+            continue
+        path = os.path.join(folder, entry)
+        with open(path, encoding="utf-8") as f:
+            m = re.match(r"\s*```toml\n(.*?)\n```", f.read(), re.S)
+        if not m:
+            errors.append(f"{path}: no TOML front matter; assess it by hand")
+            continue
+        try:
+            meta = tomllib.loads(m.group(1))
+        except tomllib.TOMLDecodeError as e:
+            errors.append(f"{path}: cannot parse front matter ({e}); assess it by hand")
+            continue
+        yield meta.get("advisory", {}).get("id", entry[:-3]), meta
+
+
+def check_advisories(db, errors):
+    for name, (version, _) in PINNED.items():
+        for adv_id, meta in advisories(db, name, errors):
+            adv = meta.get("advisory", {})
+            if adv.get("withdrawn"):
+                continue
+            versions = meta.get("versions", {})
+            try:
+                safe = any(matches(version, r) for r in
+                           versions.get("patched", []) + versions.get("unaffected", []))
+            except ValueError as e:
+                errors.append(f"{adv_id} ({name}): {e}; assess it by hand")
+                continue
+            if safe:
+                continue
+            if ACCEPTED.get(adv_id) == name:
+                continue
+            errors.append(f"{adv_id}: {name} {version} is affected ({adv.get('title') or adv.get('url', '')}); "
+                          "assess it and fix, or add it to ACCEPTED with the reason")
+
+
+def fetch_advisory_db(dest, errors):
+    try:
+        r = subprocess.run(["git", "clone", "--quiet", "--depth", "1", ADVISORY_DB, dest],
+                           capture_output=True, text=True, timeout=TIMEOUT)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        errors.append(f"{ADVISORY_DB}: clone failed ({e}); this check needs network access")
+        return False
+    if r.returncode != 0:
+        errors.append(f"{ADVISORY_DB}: clone failed: {(r.stdout + r.stderr).strip()}")
+        return False
+    return True
+
+
 def main():
-    if len(sys.argv) > 2:
-        print(f"usage: {sys.argv[0]} [RUST_DIR]", file=sys.stderr)
-        return 2
     default = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                            "..", "components", "frost_tr", "rust")
-    rust_dir = os.path.abspath(sys.argv[1] if len(sys.argv) == 2 else default)
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    ap.add_argument("rust_dir", nargs="?", default=default, help="components/frost_tr/rust")
+    ap.add_argument("--advisory-db", help="a RustSec advisory-db checkout (default: clone it)")
+    args = ap.parse_args()
+    rust_dir = os.path.abspath(args.rust_dir)
     vendor = os.path.join(rust_dir, "vendor")
 
     errors = []
     check_vendor_dir(vendor, errors)
     check_manifest(rust_dir, errors)
+    check_cargo_config(rust_dir, errors)
     check_lock(rust_dir, errors)
     if all(os.path.isdir(os.path.join(vendor, f"{n}-{v}")) for n, (v, _) in PINNED.items()):
         check_upstream(vendor, errors)
+    if args.advisory_db:
+        check_advisories(args.advisory_db, errors)
+    else:
+        with tempfile.TemporaryDirectory() as tmp:
+            db = os.path.join(tmp, "advisory-db")
+            if fetch_advisory_db(db, errors):
+                check_advisories(db, errors)
 
     if errors:
         for e in errors:
@@ -203,7 +372,8 @@ def main():
         print(WHAT_TO_DO)
         return 1
     print("OK: vendored " + ", ".join(f"{n} {v}" for n, (v, _) in PINNED.items())
-          + " match crates.io + branch-free-carry.patch and are the only copies resolved")
+          + " match crates.io + branch-free-carry.patch, are the only copies resolved, and have no"
+          " advisory beyond " + ", ".join(sorted(ACCEPTED)))
     return 0
 
 

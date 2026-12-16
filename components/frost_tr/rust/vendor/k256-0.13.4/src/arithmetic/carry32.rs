@@ -6,6 +6,9 @@
 //! from the operand and result bits. The comparisons pass through `black_box`
 //! twice, before and after the sign-bit shift, because LLVM otherwise folds
 //! the bit trick, or the 0/1 result combined with `^`/`&`, back into a compare.
+//! `black_box` is only a best-effort hint to the optimizer, not a guarantee;
+//! what enforces the result is keep-esp32's disassembly check of the device
+//! build (`scripts/check-ct-branches.py`).
 
 use core::hint::black_box;
 

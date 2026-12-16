@@ -72,6 +72,7 @@ pub(crate) const fn add_carry(a: Word, b: Word) -> (Word, Word) {
 /// computed without branches.
 #[inline(always)]
 pub(crate) const fn sub_borrow(a: Word, b: Word, borrow: Word) -> (Word, Word) {
+    debug_assert!(borrow <= 1);
     let d = a.wrapping_sub(b).wrapping_sub(borrow);
     (d, ((!a & b) | ((!a | b) & d)) >> HI_BIT)
 }

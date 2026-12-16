@@ -11,7 +11,7 @@
 
 [package]
 edition = "2021"
-rust-version = "1.65"
+rust-version = "1.86"
 name = "k256"
 version = "0.13.4"
 authors = ["RustCrypto Developers"]

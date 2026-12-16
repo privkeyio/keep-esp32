@@ -8,16 +8,6 @@ use elliptic_curve::{
     zeroize::Zeroize,
 };
 
-/// keep-esp32 patch: `a + b + ...` on `u64` with branch-free carries
-/// (see `carry32`), for the accumulators in `mul_inner`.
-macro_rules! sum64 {
-    ($a:expr $(, $b:expr)* $(,)?) => {{
-        let s: u64 = $a;
-        $(let s = add64(s, $b);)*
-        s
-    }};
-}
-
 /// Scalars modulo SECP256k1 modulus (2^256 - 2^32 - 2^9 - 2^8 - 2^7 - 2^6 - 2^4 - 1).
 /// Uses 10 32-bit limbs (little-endian), where in the normalized form
 /// first 9 contain 26 bits of the value each, and the last one contains 22 bits.
@@ -370,6 +360,16 @@ impl FieldElement10x26 {
         function, that is used inside `mul()` and `square()`, and when it is used with the same
         arguments in `square()`, compiler is able to use that fact after inlining.
         */
+
+        // keep-esp32 patch: `a + b + ...` on `u64` with branch-free carries
+        // (see `carry32`), for the accumulators below.
+        macro_rules! sum64 {
+            ($a:expr $(, $b:expr)* $(,)?) => {{
+                let s: u64 = $a;
+                $(let s = add64(s, $b);)*
+                s
+            }};
+        }
 
         let m = 0x3FFFFFFu64;
         let rr0 = 0x3D10u64;

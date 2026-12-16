@@ -12,10 +12,9 @@ impl Limb {
         let t = (b.0 as WideWord) * (c.0 as WideWord);
         let (lo, c0) = add_carry(self.0, t as Word);
         let (lo, c1) = add_carry(lo, carry.0);
-        // Cannot overflow: a + b * c + carry < 2^(2 * BITS).
-        let hi = ((t >> Self::BITS) as Word)
-            .wrapping_add(c0)
-            .wrapping_add(c1);
+        // Cannot overflow: a + b * c + carry < 2^(2 * BITS). Plain `+`, as
+        // upstream's double-width sum, so debug builds still check that.
+        let hi = ((t >> Self::BITS) as Word) + c0 + c1;
         (Limb(lo), Limb(hi))
     }
 
