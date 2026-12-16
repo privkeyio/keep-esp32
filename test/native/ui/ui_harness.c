@@ -270,9 +270,17 @@ static void *call_main(void *p) {
 
 ui_call_t *ui_call_start(void *(*fn)(void *), void *arg) {
     ui_call_t *call = calloc(1, sizeof(*call));
+    if (!call) {
+        fprintf(stderr, "ui_call_start: out of memory\n");
+        abort();
+    }
     call->fn = fn;
     call->arg = arg;
-    pthread_create(&call->thread, NULL, call_main, call);
+    int rc = pthread_create(&call->thread, NULL, call_main, call);
+    if (rc != 0) {
+        fprintf(stderr, "ui_call_start: pthread_create: %s\n", strerror(rc));
+        abort();
+    }
     return call;
 }
 

@@ -1,4 +1,4 @@
-cmake_minimum_required(VERSION 3.14)
+cmake_minimum_required(VERSION 3.18)
 project(keep_fuzz C)
 
 if(NOT UNIX)
@@ -18,7 +18,11 @@ include(FetchContent)
 FetchContent_Declare(
     cjson
     GIT_REPOSITORY https://github.com/DaveGamble/cJSON.git
-    GIT_TAG v1.7.18
+    GIT_TAG acc76239bee01d8e9c858ae2cab296704e52d916 # v1.7.18
+    # Only cJSON.c is compiled below. Pointing SOURCE_SUBDIR at a directory with
+    # no CMakeLists.txt skips add_subdirectory, whose cmake_minimum_required(3.0)
+    # CMake 4 rejects.
+    SOURCE_SUBDIR no-cmake
 )
 FetchContent_MakeAvailable(cjson)
 set(CJSON_DIR ${cjson_SOURCE_DIR})
