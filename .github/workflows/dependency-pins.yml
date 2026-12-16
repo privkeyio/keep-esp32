@@ -11,6 +11,9 @@ name: Dependency Pins
 # The scheduled run uses --strict, so upstream drift surfaces as its own failure
 # on a known day rather than never. See scripts/check-dependency-pins.sh for why
 # dependabot does not cover these dependencies.
+#
+# The scheduled run also checks the vendored crypto-bigint and k256 against the
+# RustSec database (vendored-advisories), which cargo-deny cannot do for them.
 
 permissions:
   contents: read
@@ -65,3 +68,17 @@ jobs:
       - run: ./scripts/check-dependency-pins.sh --strict
         env:
           GH_TOKEN: ${{ github.token }}
+
+  # cargo-deny cannot see the vendored crypto-bigint and k256 (path crates), so
+  # the weekly run reads the RustSec database for them; a new advisory against
+  # the pinned versions fails here without any change to this repository.
+  vendored-advisories:
+    name: Vendored crates have no new advisory
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: python3 -I scripts/check-vendored-crates.py

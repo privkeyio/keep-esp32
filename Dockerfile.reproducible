@@ -11,7 +11,7 @@ ENV SOURCE_DATE_EPOCH=${SOURCE_DATE_EPOCH}
 # The image's toolchains belong to its esp user; build in a directory it owns.
 RUN mkdir -p /home/esp/work
 WORKDIR /home/esp/work
-COPY --chown=esp:esp scripts/build-frost-tr.sh scripts/build-frost-tr.sh
+COPY --chown=esp:esp scripts/build-frost-tr.sh scripts/check-ct-branches.py scripts/
 COPY --chown=esp:esp components/frost_tr/rust components/frost_tr/rust
 RUN FROST_TR_TARGET_DIR=/tmp/frost_tr-target bash scripts/build-frost-tr.sh
 

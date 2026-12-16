@@ -142,6 +142,15 @@ run_probe components/frost_tr/rust/src/probe_ok.rs '// OsRng is not used here: d
 fn f() { let x = 1; }
 ' pass "a comment naming a banned RNG is not a draw"
 
+run_probe components/frost_tr/rust/vendor/probe_upstream.rs 'fn f() { let mut r = rand_core::OsRng; }
+' pass "upstream test code in a vendored crate is pinned elsewhere, not scanned"
+
+run_probe components/frost_tr/rust/vendor/probe.patch '--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -1,1 +1,2 @@
++fn f() { let mut r = rand_core::OsRng; }
+' fail "a vendored-crate patch that adds an OS RNG is rejected"
+
 run_probe main/probe_dead.c '#if 0
 void f(void){ esp_wifi_start(); }
 #endif

@@ -104,6 +104,17 @@ jobs:
         with:
           manifest-path: components/frost_tr/rust/Cargo.toml
           arguments: ""
+      # cargo-deny only matches advisories against registry crates, so it does
+      # not see the vendored crypto-bigint and k256. Hold them to the reviewed
+      # versions and patch; see components/frost_tr/rust/vendor/README.md.
+      - name: Self-test the vendored-crate guard
+        run: ./scripts/test-vendored-crates.sh
+      - name: Vendored crates are the reviewed versions and patch, with no new advisory
+        run: python3 -I scripts/check-vendored-crates.py
+      # The disassembly check itself runs inside scripts/build-frost-tr.sh, in
+      # the toolchain image; its self-test needs no toolchain.
+      - name: Self-test the constant-time branch guard
+        run: python3 -I scripts/test-ct-branches.py
 
   native-tests:
     runs-on: ubuntu-latest
@@ -164,6 +175,29 @@ jobs:
         run: |
           python3 scripts/gen-frost-tr-vectors.py --check
           scripts/build-frost-tr.sh --docker --test
+
+      # The step above runs on x86_64, where k256 and crypto-bigint use their
+      # 64-bit code. The device runs the 32-bit field and scalar code, patched
+      # under components/frost_tr/rust/vendor/; this runs the same tests on it.
+      # Pinned, like the device toolchain (FROST_TR_IMAGE is Rust 1.95), so a
+      # runner image update cannot change what these tests build with.
+      - name: frost_tr tests on a 32-bit target
+        working-directory: keep-esp32/components/frost_tr/rust
+        env:
+          CARGO_TARGET_I686_UNKNOWN_LINUX_MUSL_LINKER: rust-lld
+        run: |
+          rustup toolchain install 1.95.0 --profile minimal --target i686-unknown-linux-musl
+          cargo +1.95.0 test --lib --locked --target i686-unknown-linux-musl
+
+      # The patch's own tests (carry32, the limb carries against wide
+      # arithmetic), k256's field and scalar proptests and crypto-bigint's
+      # tests/proptests.rs (add/sub/mul, mod and wrapping, against num-bigint),
+      # on the same 32-bit code.
+      - name: Vendored crypto-bigint and k256 test suites on a 32-bit target
+        working-directory: keep-esp32
+        env:
+          RUST_TOOLCHAIN: 1.95.0
+        run: scripts/vendored-crate-tests.sh
 
       # The device harness links frost_tr built for the runner; frost_tool, the host
       # side of a FROST round, is built by the native CMake with the runner's cargo.
