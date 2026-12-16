@@ -510,11 +510,26 @@ mod tests {
         }
     }
 
+    /// BIP340 verification, as Taproot and Nostr do it, against the 32-byte
+    /// x-only key, by k256's verifier rather than the crate under test (#167).
+    fn assert_bip340(xonly: &[u8], msg: &[u8; 32], sig: &frost::Signature) {
+        let vk = k256::schnorr::VerifyingKey::from_bytes(xonly).unwrap();
+        let sig = k256::schnorr::Signature::try_from(&sig.serialize().unwrap()[..]).unwrap();
+        vk.verify_raw(msg, &sig).unwrap();
+        let mut other = *msg;
+        other[0] ^= 1;
+        assert!(vk.verify_raw(&other, &sig).is_err());
+    }
+
     /// One full round: participant `dev` signs through the C interface, the
     /// other `signers` with frost-secp256k1-tr directly, as keep would.
     fn round(g: &Group, dev: u16, signers: &[u16], msg: &[u8; 32]) {
-        let kp = g.kps[&id(dev)].serialize().unwrap();
-        let (mut dev_nonces, dev_commitments) = device_commit(&kp);
+        round_from(g, dev, &g.kps[&id(dev)].serialize().unwrap(), signers, msg);
+    }
+
+    /// As `round`, with the device holding the key package bytes `kp`.
+    fn round_from(g: &Group, dev: u16, kp: &[u8], signers: &[u16], msg: &[u8; 32]) {
+        let (mut dev_nonces, dev_commitments) = device_commit(kp);
         let mut nonces = BTreeMap::new();
         let mut commitments = BTreeMap::from([(id(dev), dev_commitments)]);
         for &i in signers.iter().filter(|&&i| i != dev) {
@@ -524,7 +539,7 @@ mod tests {
         }
         let package = SigningPackage::new(commitments, msg);
         let sp = package.serialize().unwrap();
-        let share = device_sign(&kp, &mut dev_nonces, &sp, msg).unwrap();
+        let share = device_sign(kp, &mut dev_nonces, &sp, msg).unwrap();
         assert_eq!(dev_nonces, [0u8; 64]);
         let mut shares = BTreeMap::from([(id(dev), frost::round2::SignatureShare::deserialize(&share).unwrap())]);
         for (i, n) in &nonces {
@@ -532,6 +547,7 @@ mod tests {
         }
         let sig = frost::aggregate(&package, &shares, &g.pubkeys).unwrap();
         g.pubkeys.verifying_key().verify(msg, &sig).unwrap();
+        assert_bip340(&g.pubkeys.verifying_key().serialize().unwrap()[1..], msg, &sig);
     }
 
     #[test]
@@ -722,17 +738,22 @@ mod tests {
         let _g = with_rng();
         for odd in [false, true] {
             let g = group(3, 5, odd);
+            let mut device = Vec::new();
             for kp in g.kps.values() {
                 let (rebuilt, n) = from_legacy(&legacy(kp, 5, true)).unwrap();
                 assert_eq!(rebuilt, kp.serialize().unwrap());
                 assert_eq!(n, 5);
+                if identifier_u16(kp) == 4 {
+                    device = rebuilt;
+                }
             }
+            round_from(&g, 4, &device, &[1, 4, 5], &[0x67; 32]);
         }
         let g = group(2, 3, false);
         let kp = &g.kps[&id(3)];
         let (rebuilt, n) = from_legacy(&legacy(kp, 3, false)).unwrap();
-        assert_eq!((rebuilt, n), (kp.serialize().unwrap(), 3), "102-byte form means min_signers 2");
-        round(&g, 3, &[2, 3], &[0x66; 32]);
+        assert_eq!((&rebuilt, n), (&kp.serialize().unwrap(), 3), "102-byte form means min_signers 2");
+        round_from(&g, 3, &rebuilt, &[2, 3], &[0x66; 32]);
     }
 
     #[test]
@@ -876,6 +897,7 @@ mod tests {
                 let sig = frost::aggregate(&package, &shares, &pubkeys).unwrap();
                 pubkeys.verifying_key().verify(&msg, &sig).unwrap();
                 assert_eq!(pubkeys.verifying_key().serialize().unwrap()[1..], unhex(c["child_pubkey"].as_str().unwrap())[..]);
+                assert_bip340(&unhex(c["child_pubkey"].as_str().unwrap()), &msg, &sig);
             }
         }
     }
@@ -977,6 +999,7 @@ mod tests {
                 let mut lift = vec![0x02];
                 lift.extend(&output_key);
                 frost::VerifyingKey::deserialize(&lift).unwrap().verify(&msg, &sig).unwrap();
+                assert_bip340(&output_key, &msg, &sig);
             }
         }
     }
