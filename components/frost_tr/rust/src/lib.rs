@@ -510,6 +510,17 @@ mod tests {
         }
     }
 
+    /// BIP340 verification, as Taproot and Nostr do it, against the 32-byte
+    /// x-only key, by k256's verifier rather than the crate under test (#167).
+    fn assert_bip340(xonly: &[u8], msg: &[u8; 32], sig: &frost::Signature) {
+        let vk = k256::schnorr::VerifyingKey::from_bytes(xonly).unwrap();
+        let sig = k256::schnorr::Signature::try_from(&sig.serialize().unwrap()[..]).unwrap();
+        vk.verify_raw(msg, &sig).unwrap();
+        let mut other = *msg;
+        other[0] ^= 1;
+        assert!(vk.verify_raw(&other, &sig).is_err());
+    }
+
     /// One full round: participant `dev` signs through the C interface, the
     /// other `signers` with frost-secp256k1-tr directly, as keep would.
     fn round(g: &Group, dev: u16, signers: &[u16], msg: &[u8; 32]) {
@@ -532,6 +543,7 @@ mod tests {
         }
         let sig = frost::aggregate(&package, &shares, &g.pubkeys).unwrap();
         g.pubkeys.verifying_key().verify(msg, &sig).unwrap();
+        assert_bip340(&g.pubkeys.verifying_key().serialize().unwrap()[1..], msg, &sig);
     }
 
     #[test]
@@ -727,6 +739,7 @@ mod tests {
                 assert_eq!(rebuilt, kp.serialize().unwrap());
                 assert_eq!(n, 5);
             }
+            round(&g, 4, &[1, 4, 5], &[0x67; 32]);
         }
         let g = group(2, 3, false);
         let kp = &g.kps[&id(3)];
@@ -876,6 +889,7 @@ mod tests {
                 let sig = frost::aggregate(&package, &shares, &pubkeys).unwrap();
                 pubkeys.verifying_key().verify(&msg, &sig).unwrap();
                 assert_eq!(pubkeys.verifying_key().serialize().unwrap()[1..], unhex(c["child_pubkey"].as_str().unwrap())[..]);
+                assert_bip340(&unhex(c["child_pubkey"].as_str().unwrap()), &msg, &sig);
             }
         }
     }
@@ -977,6 +991,7 @@ mod tests {
                 let mut lift = vec![0x02];
                 lift.extend(&output_key);
                 frost::VerifyingKey::deserialize(&lift).unwrap().verify(&msg, &sig).unwrap();
+                assert_bip340(&output_key, &msg, &sig);
             }
         }
     }
