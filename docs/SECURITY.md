@@ -37,6 +37,8 @@ Note that `rng_healthy`, `self_test_ok` and `rng_failed_checks` stay green in al
 
 The device stores FROST threshold key shares, not full private keys. Signing requires coordination with other participants via the Keep CLI over Nostr relays. The device itself never sees the full private key.
 
+The host cannot check that the device's signing nonces are random, so compromised firmware could leak its share through them while every signature still verifies. [`ANTI_EXFIL.md`](ANTI_EXFIL.md) proposes a design to close that channel; it is not implemented.
+
 ## Timing Side Channels
 
 FROST signing runs in `components/frost_tr` on k256 and crypto-bigint. On the ESP32-S3 (Xtensa, no set-on-less-than instruction) the compiler turned their carries and comparisons into conditional branches on secret data: the signing share, and the nonce during `k * G`. Both crates are vendored and patched so that field and scalar arithmetic, and the constant-time table lookup in scalar multiplication, compute those values without branching; see [`components/frost_tr/rust/vendor/README.md`](../components/frost_tr/rust/vendor/README.md). The NIP-44 MAC check compares tags without branching for the same reason (the `subtle` byte comparison it replaced compiled to a branch per byte).
