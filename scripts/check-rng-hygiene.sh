@@ -274,10 +274,24 @@ fi
 # with ftr_init(). An OS or thread-local RNG, or a generator seeded from
 # "entropy", would bypass the health checks and, on the device, the entropy
 # source; getrandom in a lockfile is the same bypass arriving as a dependency.
-rust_bad=$(git ls-files '*.rs' | grep -vE '^(test|fuzz)/' | while read -r f; do
-  grep -nHE '(getrandom|OsRng|thread_rng|ThreadRng|from_entropy|from_os_rng|rand::rng\()' "$f" \
+#
+# The vendored crates under components/frost_tr/rust/vendor/ are skipped: their
+# upstream unit tests and benches use OsRng, which is never compiled into
+# frost_tr. scripts/check-vendored-crates.py pins every byte there to the
+# crates.io release plus vendor/branch-free-carry.patch, so the only code this
+# repo adds to them is the patch, and the patch's added lines are scanned below.
+# The Cargo.lock check still catches getrandom arriving through them.
+RUST_RNG='(getrandom|OsRng|thread_rng|ThreadRng|from_entropy|from_os_rng|rand::rng\()'
+VENDOR_DIR='components/frost_tr/rust/vendor/'
+rust_bad=$(git ls-files '*.rs' | grep -vE '^(test|fuzz)/' | grep -vF "$VENDOR_DIR" | while read -r f; do
+  grep -nHE "$RUST_RNG" "$f" \
     | grep -vE '^[^:]*:[0-9]+:[[:space:]]*//' | grep -vF "$OPT_OUT" || true
 done)
+patch_bad=$(git ls-files "${VENDOR_DIR}*.patch" | while read -r f; do
+  grep -nHE '^\+' "$f" | grep -vE '^[^:]*:[0-9]+:\+\+\+ ' \
+    | grep -E "$RUST_RNG" | grep -vE '^[^:]*:[0-9]+:\+[[:space:]]*//' || true
+done)
+rust_bad="$rust_bad${patch_bad:+$(printf '\n%s' "$patch_bad")}"
 lock_bad=$(git ls-files 'Cargo.lock' '*/Cargo.lock' | while read -r f; do
   grep -nHE '^name = "getrandom"' "$f" || true
 done)
