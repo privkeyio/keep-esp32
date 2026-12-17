@@ -56,11 +56,16 @@ int storage_save_share(const char *group, const char *share_hex);
  * as a counted attempt. Returns 0, ERR_PIN_* or STORAGE_ERR_*; the key is cleared on any
  * failure. */
 int storage_unlock(const char *pin);
+/* STORAGE_ERR_IO, not NOT_FOUND, when the share is missing but a slot could not be read. */
 int storage_load_share(const char *group, char *share_hex, size_t len);
 
 int storage_delete_share(const char *group);
 
 int storage_list_shares(char groups[][STORAGE_GROUP_LEN + 1], int max_groups);
+
+/* As storage_list_shares, and sets *read_failed (if not NULL) when a slot could not be
+ * read from flash, so a share may be missing from the list. */
+int storage_list_shares_ex(char groups[][STORAGE_GROUP_LEN + 1], int max_groups, bool *read_failed);
 
 bool storage_has_share(const char *group);
 

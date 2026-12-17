@@ -20,6 +20,7 @@
 /* One slot of share storage, holding hex as storage.c's API does. */
 static char stored_hex[STORAGE_SHARE_LEN * 2 + 1];
 static bool stored = false;
+static int load_error = STORAGE_OK;
 
 int storage_save_share(const char *group, const char *share_hex) {
     (void)group;
@@ -33,6 +34,9 @@ int storage_save_share(const char *group, const char *share_hex) {
 
 int storage_load_share(const char *group, char *share_hex, size_t len) {
     (void)group;
+    if (load_error != STORAGE_OK) {
+        return load_error;
+    }
     if (!stored || strlen(stored_hex) >= len) {
         return STORAGE_ERR_NOT_FOUND;
     }
@@ -145,6 +149,35 @@ static int test_store(void) {
     return 0;
 }
 
+static int test_load_errors(void) {
+    TEST("a slot that fails authentication is damaged, other failures keep their code");
+    share_key_t k = sample(136);
+    if (share_key_save("g", &k) != SHARE_KEY_OK)
+        FAIL("save failed");
+    uint8_t raw[STORAGE_SHARE_LEN];
+    size_t len = 0;
+    static const struct {
+        int storage;
+        int share;
+    } cases[] = {
+        {STORAGE_ERR_DECRYPT, SHARE_KEY_ERR_DAMAGED},
+        {STORAGE_ERR_INVALID_DATA, SHARE_KEY_ERR_DECODE},
+        {STORAGE_ERR_NOT_FOUND, SHARE_KEY_ERR_NOT_FOUND},
+        {STORAGE_ERR_IO, STORAGE_ERR_IO},
+        {STORAGE_ERR_CRYPTO_NOT_INIT, STORAGE_ERR_CRYPTO_NOT_INIT},
+        {ERR_PIN_MUST_WAIT, ERR_PIN_MUST_WAIT},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        load_error = cases[i].storage;
+        int ret = share_raw_load("g", raw, &len);
+        load_error = STORAGE_OK;
+        if (ret != cases[i].share)
+            FAIL("storage error mapped wrongly");
+    }
+    PASS();
+    return 0;
+}
+
 int main(void) {
     printf("Share payload tests\n");
     int failed = 0;
@@ -152,6 +185,7 @@ int main(void) {
     failed += test_legacy_lengths();
     failed += test_malformed();
     failed += test_store();
+    failed += test_load_errors();
     printf("%s: %d failed\n", failed ? "FAILED" : "OK", failed);
     return failed ? 1 : 0;
 }

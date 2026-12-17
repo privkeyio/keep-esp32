@@ -15,8 +15,10 @@ void frost_signer_cleanup_stale(void);
  * a new one. */
 void frost_signer_discard_sessions(void);
 /* Rewrites every share stored before protocol 2 in the protocol 2 format. One that cannot
- * be rebuilt into a valid key package is left in place and counted, never deleted. Run
- * after each unlock. */
+ * be rebuilt into a valid key package, cannot be read as a share, or cannot be decrypted
+ * with this PIN (damaged, or stored under a different PIN by earlier firmware) is left in
+ * place and counted, never deleted. Nonzero if a share could not be read or saved this
+ * time and is worth retrying. Run after each unlock. */
 int frost_signer_migrate_shares(int *migrated, int *unmigratable);
 /* The validated metadata storage_export_share() records for `group`'s share. */
 int frost_signer_export_meta(const char *group, share_export_meta_t *meta);

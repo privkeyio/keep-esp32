@@ -795,6 +795,63 @@ def legacy_shares(build):
     d.close()
 
 
+def damaged_shares(build):
+    group = Group(build, 2, 3, "odd")
+    d = Device(os.path.join(build, "keep_device"), "damaged")
+    d.index = 3
+    d.rpc("test_plant_share", {"group": "g", "share": group.run("legacy", group.kp[3], "3")})
+    dmg = group.run("legacy", group.kp[1], "3")
+    d.rpc("test_plant_share", {"group": "dmg", "share": dmg})
+    d.rpc("test_plant_share", {"group": "new", "share": "020003" + group.kp[2]})
+    d.rpc("test_fail_share_load", {"group": "dmg", "kind": "damaged"})
+    check("a slot that fails authentication is reported unmigratable beside the good share",
+          d.rpc("test_migrate_shares") == {"status": 0, "migrated": 1, "unmigratable": 1})
+    check("the good legacy share is migrated",
+          d.rpc("test_read_share", {"group": "g"})["share"] == "020003" + group.kp[3])
+    check("the protocol 2 share is left as it was",
+          d.rpc("test_read_share", {"group": "new"})["share"] == "020003" + group.kp[2])
+    expect_error("the damaged share is refused", lambda: d.rpc("get_share_pubkey", {"group": "dmg"}),
+                 "Share cannot be decrypted with this PIN")
+    expect_error("and refused for signing",
+                 lambda: d.rpc("frost_commit", {"group": "dmg", "session_id": secrets.token_hex(32),
+                                                "message": secrets.token_hex(32)}),
+                 "Share cannot be decrypted with this PIN")
+    d.rpc("test_fail_share_load", {"group": "dmg", "kind": "none"})
+    check("the damaged slot is kept, not deleted, byte for byte", d.rpc("test_read_share", {"group": "dmg"})["share"] == dmg)
+    d.rpc("test_fail_share_load", {"group": "dmg", "kind": "unreadable"})
+    r = d.rpc("test_migrate_shares")
+    check("a share that could not be read leaves migration incomplete, not unmigratable",
+          r["status"] != 0 and r["migrated"] == 0 and r["unmigratable"] == 0)
+    d.rpc("test_fail_share_load", {"group": "dmg", "kind": "unlisted"})
+    r = d.rpc("test_migrate_shares")
+    check("a slot that cannot be read while listing leaves migration incomplete",
+          r["status"] != 0 and r["migrated"] == 0 and r["unmigratable"] == 0)
+    d.rpc("test_fail_share_load", {"group": "dmg", "kind": "none"})
+    check("once readable it migrates on the retry",
+          d.rpc("test_migrate_shares") == {"status": 0, "migrated": 1, "unmigratable": 0})
+    check("and the migrated shares are not reported again",
+          d.rpc("test_migrate_shares") == {"status": 0, "migrated": 0, "unmigratable": 0})
+    d.close()
+
+    d = Device(os.path.join(build, "keep_device"), "undecodable")
+    d.index = 3
+    bad = "02" + group.kp[3][:2]
+    d.rpc("test_plant_share", {"group": "bad", "share": bad})
+    check("a payload that is neither format is unmigratable, not retried",
+          d.rpc("test_migrate_shares") == {"status": 0, "migrated": 0, "unmigratable": 1})
+    check("and is kept byte for byte", d.rpc("test_read_share", {"group": "bad"})["share"] == bad)
+    expect_error("and refused", lambda: d.rpc("get_share_pubkey", {"group": "bad"}),
+                 "Stored share is invalid")
+    lost = group.run("legacy", group.kp[3], "3")
+    d.rpc("test_plant_share", {"group": "lost", "share": lost})
+    d.rpc("test_fail_share_load", {"group": "lost", "kind": "missing"})
+    check("a listed share no load can find is unmigratable, not retried",
+          d.rpc("test_migrate_shares") == {"status": 0, "migrated": 0, "unmigratable": 2})
+    d.rpc("test_fail_share_load", {"group": "lost", "kind": "none"})
+    check("and is kept", d.rpc("test_read_share", {"group": "lost"})["share"] == lost)
+    d.close()
+
+
 def regtest(build, knots_bin):
     datadir = tempfile.mkdtemp(prefix="keep-e2e-")
     rpcport, p2pport = free_port(), free_port()
@@ -893,6 +950,7 @@ def main():
     signing_gate(build)
     session_safety(build)
     legacy_shares(build)
+    damaged_shares(build)
     if os.environ.get("KNOTS_BIN"):
         regtest(build, os.environ["KNOTS_BIN"])
     print("e2e: all checks passed")

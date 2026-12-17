@@ -430,6 +430,46 @@ static int test_load_nonexistent(void) {
     if (storage_load_share("nonexistent", buf, sizeof(buf)) != STORAGE_ERR_NOT_FOUND)
         FAIL("should fail");
 
+    if (storage_save_share("grp", "deadbeef") != 0)
+        FAIL("save failed");
+    mock_read_fault_from = STORAGE_SHARE_SLOT_SIZE;
+    int found = storage_load_share("grp", buf, sizeof(buf));
+    int missing = storage_load_share("nonexistent", buf, sizeof(buf));
+    mock_read_fault_from = SIZE_MAX;
+    if (found != STORAGE_OK || missing != STORAGE_ERR_IO)
+        FAIL("a share missing while a slot could not be read must be an I/O error");
+
+    char groups[STORAGE_MAX_SHARES][STORAGE_GROUP_LEN + 1];
+    bool read_failed = false;
+    mock_read_fault_from = STORAGE_SHARE_SLOT_SIZE;
+    int listed = storage_list_shares_ex(groups, STORAGE_MAX_SHARES, &read_failed);
+    mock_read_fault_from = SIZE_MAX;
+    if (listed != 1 || !read_failed)
+        FAIL("listing must report a slot it could not read");
+    read_failed = true;
+    if (storage_list_shares_ex(groups, STORAGE_MAX_SHARES, &read_failed) != 1 || read_failed)
+        FAIL("listing without a read fault must clear the flag");
+
+    PASS();
+    return 0;
+}
+
+static int test_listed_but_unloadable(void) {
+    TEST("a group name with bytes after its NUL is listed but not loadable");
+    reset_flash();
+    if (storage_init() != 0)
+        FAIL("init failed");
+    if (storage_save_share("abc", "deadbeef") != 0)
+        FAIL("save failed");
+    mock_flash[offsetof(share_slot_t, group) + 4] = 'x';
+
+    char groups[STORAGE_MAX_SHARES][STORAGE_GROUP_LEN + 1];
+    char buf[128];
+    if (storage_list_shares(groups, STORAGE_MAX_SHARES) != 1 || strcmp(groups[0], "abc") != 0)
+        FAIL("the slot should be listed by the name before its NUL");
+    if (storage_load_share("abc", buf, sizeof(buf)) != STORAGE_ERR_NOT_FOUND)
+        FAIL("and loading that name finds nothing");
+
     PASS();
     return 0;
 }
@@ -1017,6 +1057,7 @@ int main(void) {
     failures += test_delete();
     failures += test_delete_nonexistent();
     failures += test_load_nonexistent();
+    failures += test_listed_but_unloadable();
     failures += test_list_shares();
     failures += test_full_slots();
     failures += test_invalid_group_name();
