@@ -1,6 +1,7 @@
 {
   "name": "Keep FROST Signer",
-  "version": "0.2.2",
+  "version": "0.3.0",
+  "new_install_prompt_erase": true,
   "builds": [
     {
       "chipFamily": "ESP32-S3",
