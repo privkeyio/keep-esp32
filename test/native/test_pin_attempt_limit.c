@@ -85,6 +85,7 @@ se_status_t se_get_serial(uint8_t serial[SE_SERIAL_SIZE]) {
 #define STORAGE_CRYPTO_TAG_SIZE    16
 #define STORAGE_CRYPTO_MAX_PIN_LEN 64
 #define STORAGE_CRYPTO_NO_VERIFIER 1
+#define STORAGE_CRYPTO_ERR_AUTH    -2
 
 #include "crypto_asm.h"
 #include "random_utils.h"
@@ -628,11 +629,45 @@ static int test_unlock_verifier(void) {
     return 0;
 }
 
+static int test_decrypt_tamper_is_auth_failure(void) {
+    TEST("a tampered tag is an authentication failure; no key means the decrypt never ran");
+    reset_test_state();
+    pin_state_loaded = false;
+    if (storage_crypto_init("1234") != 0)
+        FAIL("init failed");
+    const uint8_t plain[24] = "frost share placeholder";
+    const uint8_t aad[4] = {1, 2, 3, 4};
+    uint8_t nonce[STORAGE_CRYPTO_NONCE_SIZE];
+    uint8_t tag[STORAGE_CRYPTO_TAG_SIZE];
+    uint8_t ct[sizeof(plain)];
+    uint8_t out[sizeof(plain)];
+    if (storage_crypto_encrypt(plain, sizeof(plain), aad, sizeof(aad), nonce, ct, tag) != 0)
+        FAIL("encrypt failed");
+    if (storage_crypto_decrypt(ct, sizeof(ct), aad, sizeof(aad), nonce, tag, out) != 0 ||
+        memcmp(out, plain, sizeof(plain)) != 0)
+        FAIL("round trip failed");
+    tag[0] ^= 0x01;
+    int tampered = storage_crypto_decrypt(ct, sizeof(ct), aad, sizeof(aad), nonce, tag, out);
+    tag[0] ^= 0x01;
+    ct[0] ^= 0x80;
+    int damaged = storage_crypto_decrypt(ct, sizeof(ct), aad, sizeof(aad), nonce, tag, out);
+    ct[0] ^= 0x80;
+    storage_crypto_clear();
+    int no_key = storage_crypto_decrypt(ct, sizeof(ct), aad, sizeof(aad), nonce, tag, out);
+    if (tampered != STORAGE_CRYPTO_ERR_AUTH || damaged != STORAGE_CRYPTO_ERR_AUTH)
+        FAIL("a tag mismatch must read as an authentication failure");
+    if (no_key != -1)
+        FAIL("a decrypt with no key must read as never run");
+    PASS();
+    return 0;
+}
+
 int main(void) {
     printf("\n=== PIN Attempt Limiting Tests ===\n\n");
 
     int failures = 0;
     failures += test_initial_state();
+    failures += test_decrypt_tamper_is_auth_failure();
     failures += test_delay_schedule();
     failures += test_attempt_tracking();
     failures += test_success_resets_counter();

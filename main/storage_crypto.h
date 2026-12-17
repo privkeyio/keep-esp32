@@ -52,6 +52,10 @@ int storage_crypto_encrypt(const uint8_t *plaintext, size_t plaintext_len, const
                            size_t aad_len, uint8_t nonce[STORAGE_CRYPTO_NONCE_SIZE],
                            uint8_t *ciphertext, uint8_t tag[STORAGE_CRYPTO_TAG_SIZE]);
 
+#define STORAGE_CRYPTO_ERR_AUTH -2
+/* 0, STORAGE_CRYPTO_ERR_AUTH when the decrypt ran and failed (the tag does not match: wrong
+ * key or damaged data, or any engine error once decryption started), or -1 when the decrypt
+ * never started (no key, bad arguments, or the cipher could not be set up). */
 int storage_crypto_decrypt(const uint8_t *ciphertext, size_t ciphertext_len, const uint8_t *aad,
                            size_t aad_len, const uint8_t nonce[STORAGE_CRYPTO_NONCE_SIZE],
                            const uint8_t tag[STORAGE_CRYPTO_TAG_SIZE], uint8_t *plaintext);

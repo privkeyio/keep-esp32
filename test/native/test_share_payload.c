@@ -166,6 +166,7 @@ static int test_load_errors(void) {
         {STORAGE_ERR_IO, STORAGE_ERR_IO},
         {STORAGE_ERR_CRYPTO_NOT_INIT, STORAGE_ERR_CRYPTO_NOT_INIT},
         {ERR_PIN_MUST_WAIT, ERR_PIN_MUST_WAIT},
+        {-1, SHARE_KEY_ERR_NOT_FOUND},
     };
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
         load_error = cases[i].storage;

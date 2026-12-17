@@ -9,14 +9,15 @@
 #include "frost_tr.h"
 #include "storage.h"
 
+/* SHARE_KEY_ERR_DAMAGED: the slot fails authentication under the unlocked PIN, so it is
+ * damaged or was stored under a different PIN by firmware before v0.3.0, which never
+ * checked it. All SHARE_KEY_ERR_* are negative; STORAGE_ERR_* are positive. */
 #define SHARE_KEY_OK            0
 #define SHARE_KEY_ERR_NOT_FOUND -1
 #define SHARE_KEY_ERR_DECODE    -2
 #define SHARE_KEY_ERR_LEGACY    -3
 #define SHARE_KEY_ERR_SAVE      -4
-/* The slot fails authentication under the unlocked PIN: damaged, or stored under a
- * different PIN by firmware before v0.3.0, which never checked it. */
-#define SHARE_KEY_ERR_DAMAGED -5
+#define SHARE_KEY_ERR_DAMAGED   -5
 
 /* Protocol 2 share payload, stored encrypted in the share slot:
  * version 0x02 | participants u16 BE | frost-core KeyPackage serialization.
@@ -40,9 +41,10 @@ int share_payload_decode(const uint8_t *payload, size_t len, share_key_t *out);
 
 int share_key_load(const char *group, share_key_t *out);
 int share_key_save(const char *group, const share_key_t *key);
-/* The stored bytes as they are, for migrating a pre-protocol-2 share. A slot that is not
- * encrypted reads as SHARE_KEY_ERR_DECODE; any storage failure other than DECRYPT,
- * INVALID_DATA and NOT_FOUND is returned as its STORAGE_ERR_* code, all of them positive. */
+/* The stored bytes as they are, for migrating a pre-protocol-2 share. A slot that fails
+ * authentication reads as SHARE_KEY_ERR_DAMAGED, one that is not encrypted as
+ * SHARE_KEY_ERR_DECODE, a missing one as SHARE_KEY_ERR_NOT_FOUND. Any other positive code
+ * (STORAGE_ERR_*, ERR_PIN_*) is returned as it is; a non-positive one as NOT_FOUND. */
 int share_raw_load(const char *group, uint8_t out[STORAGE_SHARE_LEN], size_t *out_len);
 
 #endif

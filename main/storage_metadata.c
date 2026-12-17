@@ -225,11 +225,13 @@ int storage_load_metadata(const char *group, group_metadata_t *metadata) {
 
     uint8_t decrypted[sizeof(encrypted)];
     null_terminate_metadata_group(&slot);
-    if (storage_crypto_decrypt(encrypted, encrypted_len, (const uint8_t *)slot.group,
-                               STORAGE_GROUP_LEN + 1, slot.nonce, slot.tag, decrypted) != 0) {
+    int ret = storage_crypto_decrypt(encrypted, encrypted_len, (const uint8_t *)slot.group,
+                                     STORAGE_GROUP_LEN + 1, slot.nonce, slot.tag, decrypted);
+    if (ret != 0) {
         secure_memzero(&slot, sizeof(slot));
         secure_memzero(encrypted, sizeof(encrypted));
-        return STORAGE_ERR_DECRYPT;
+        secure_memzero(decrypted, sizeof(decrypted));
+        return ret == STORAGE_CRYPTO_ERR_AUTH ? STORAGE_ERR_DECRYPT : STORAGE_ERR_IO;
     }
     memcpy(&slot.threshold, decrypted, encrypted_len);
     secure_memzero(encrypted, sizeof(encrypted));

@@ -56,7 +56,8 @@ int storage_save_share(const char *group, const char *share_hex);
  * as a counted attempt. Returns 0, ERR_PIN_* or STORAGE_ERR_*; the key is cleared on any
  * failure. */
 int storage_unlock(const char *pin);
-/* STORAGE_ERR_IO, not NOT_FOUND, when the share is missing but a slot could not be read. */
+/* STORAGE_ERR_IO, not NOT_FOUND, when the share is missing but a slot could not be read;
+ * STORAGE_ERR_IO, not DECRYPT, when the decrypt could not be run. */
 int storage_load_share(const char *group, char *share_hex, size_t len);
 
 int storage_delete_share(const char *group);

@@ -58,6 +58,7 @@ static inline bool storage_crypto_can_keep_verifier(void) {
 }
 
 #define STORAGE_CRYPTO_NO_VERIFIER 1
+#define STORAGE_CRYPTO_ERR_AUTH    -2
 static int mock_check_verifier_result = STORAGE_CRYPTO_NO_VERIFIER;
 static int mock_store_verifier_result = 0;
 static int mock_store_verifier_calls = 0;
@@ -160,7 +161,7 @@ static inline int storage_crypto_decrypt(const uint8_t *ciphertext, size_t len, 
     mock_decrypt_saw_begin = mock_begin_attempt_calls > 0;
     if (mock_decrypt_fail_first > 0) {
         mock_decrypt_fail_first--;
-        return -1;
+        return STORAGE_CRYPTO_ERR_AUTH;
     }
     if (mock_decrypt_result != 0) {
         return mock_decrypt_result;

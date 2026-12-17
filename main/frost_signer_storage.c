@@ -9,6 +9,14 @@
 #define LEGACY_SHARE_LEN          102
 #define LEGACY_SHARE_LEN_WITH_MIN 104
 
+_Static_assert(SHARE_KEY_ERR_NOT_FOUND < 0 && SHARE_KEY_ERR_DECODE < 0 &&
+                   SHARE_KEY_ERR_LEGACY < 0 && SHARE_KEY_ERR_SAVE < 0 && SHARE_KEY_ERR_DAMAGED < 0,
+               "share_raw_load tells its own codes from storage codes by sign");
+_Static_assert(STORAGE_ERR_NOT_INIT > 0 && STORAGE_ERR_CRYPTO_NOT_INIT > 0 && STORAGE_ERR_IO > 0 &&
+                   STORAGE_ERR_NOT_FOUND > 0 && STORAGE_ERR_RATE_LIMITED > 0 &&
+                   ERR_PIN_MUST_WAIT > 0 && ERR_PIN_BRICKED > 0,
+               "storage codes share_raw_load passes through must be positive");
+
 int share_payload_encode(const share_key_t *key, uint8_t out[STORAGE_SHARE_LEN], size_t *out_len) {
     if (!key || !out || !out_len || key->key_package_len == 0 ||
         key->key_package_len > SHARE_KEY_PACKAGE_MAX) {
@@ -52,7 +60,8 @@ int share_raw_load(const char *group, uint8_t out[STORAGE_SHARE_LEN], size_t *ou
         return ret == STORAGE_ERR_DECRYPT        ? SHARE_KEY_ERR_DAMAGED
                : ret == STORAGE_ERR_INVALID_DATA ? SHARE_KEY_ERR_DECODE
                : ret == STORAGE_ERR_NOT_FOUND    ? SHARE_KEY_ERR_NOT_FOUND
-                                                 : ret;
+               : ret > 0                         ? ret
+                                                 : SHARE_KEY_ERR_NOT_FOUND;
     }
     int len = hex_to_bytes(hex, out, STORAGE_SHARE_LEN);
     secure_memzero(hex, sizeof(hex));
