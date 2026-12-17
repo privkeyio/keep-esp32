@@ -1183,6 +1183,35 @@ static int test_interrupted_slot_engine_error_keeps_marker(void) {
     return 0;
 }
 
+static int test_held_marker_defers_other_migrations(void) {
+    TEST("while a recovery is deferred, no other slot migrates and replaces its marker");
+    reset_flash();
+    if (storage_init() != 0)
+        FAIL("init failed");
+    mock_crypto_initialized = true;
+    if (storage_save_share("keep", "deadbeef") != 0)
+        FAIL("save failed");
+    put_v1_slot(1, "old");
+    if (write_migration_marker(0) != STORAGE_OK)
+        FAIL("marker write failed");
+    static const int engine_once[] = {STORAGE_CRYPTO_ERR_ENGINE};
+    mock_decrypt_sequence(engine_once, 1);
+    int ret = storage_migrate_if_needed();
+    uint8_t held = 0xFF;
+    bool marked = check_migration_marker(&held);
+    if (ret != STORAGE_ERR_MIGRATION || !slot_version_is(1, STORAGE_FORMAT_V1))
+        FAIL("a V1 slot must wait while another slot's recovery is deferred");
+    if (!marked || held != 0)
+        FAIL("the deferred recovery's marker must survive the unlock");
+    if (storage_migrate_if_needed() != STORAGE_OK || check_migration_marker(NULL) ||
+        !slot_version_is(1, STORAGE_FORMAT_CURRENT))
+        FAIL("the next unlock must recover, clear the marker, then migrate");
+    if (!storage_has_share("keep") || !storage_has_share("old"))
+        FAIL("both shares must remain");
+    PASS();
+    return 0;
+}
+
 static int test_v1_engine_error_defers_slot(void) {
     TEST("an engine error migrating one V1 slot defers it without failing the unlock");
     reset_flash();
@@ -1296,6 +1325,7 @@ int main(void) {
     failures += test_retired_checkpoint_fault_keeps_unlock();
     failures += test_interrupted_slot_kept_on_engine_error();
     failures += test_interrupted_slot_engine_error_keeps_marker();
+    failures += test_held_marker_defers_other_migrations();
     failures += test_v1_engine_error_defers_slot();
     failures += test_export_rate_limit_initial();
     failures += test_export_rate_limit_after_attempts();

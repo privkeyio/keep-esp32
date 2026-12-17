@@ -412,18 +412,18 @@ int storage_migrate_if_needed(void) {
     }
 
     uint8_t interrupted_slot;
+    bool marker_held = false;
     if (check_migration_marker(&interrupted_slot)) {
         ESP_LOGW(TAG, "Detected interrupted migration for slot %d, attempting recovery",
                  interrupted_slot);
         int recover_ret =
             interrupted_slot < MAX_SHARES ? recover_interrupted_slot(interrupted_slot) : STORAGE_OK;
-        /* The marker stays for the next unlock to retry. Migrating another slot below
-         * replaces it, which loses nothing: while the marker is set, migration has not
-         * rewritten the slot it names (that rewrite clears the marker in the same sector
-         * write), and recovery would only clear a slot proven damaged. */
+        /* The marker stays for the next unlock to retry, and no other slot is migrated
+         * meanwhile: a migration writes its own marker and would replace this one. */
         if (recover_ret == STORAGE_ERR_IO) {
             ESP_LOGE(TAG, "Could not recover interrupted slot %d; retrying at next unlock",
                      interrupted_slot);
+            marker_held = true;
         } else {
             int clear_ret = clear_migration_marker();
             if (clear_ret != STORAGE_OK) {
@@ -444,6 +444,11 @@ int storage_migrate_if_needed(void) {
         }
         null_terminate_group(&slot);
 
+        if (slot_is_v1(&slot) && marker_held) {
+            secure_memzero(&slot, sizeof(slot));
+            deferred = true;
+            continue;
+        }
         if (slot_is_v1(&slot)) {
             ESP_LOGD(TAG, "Migrating slot %d from V1 to V2", i);
             int ret = migrate_slot_v1_to_v2(i, &slot);
