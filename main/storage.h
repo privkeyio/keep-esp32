@@ -45,7 +45,9 @@ typedef struct {
 int storage_init(void);
 
 /* Run after unlock: upgrades share slots from older formats and erases the regions older
- * firmware used for signing and DKG checkpoints, which protocol 2 never reads. */
+ * firmware used for signing and DKG checkpoints, which protocol 2 never reads.
+ * STORAGE_ERR_IO when the flash failed mid-upgrade; STORAGE_ERR_MIGRATION when a slot could
+ * not be decrypted to upgrade and was left for the next unlock. */
 int storage_migrate_if_needed(void);
 
 void storage_cleanup(void);
@@ -56,7 +58,9 @@ int storage_save_share(const char *group, const char *share_hex);
  * as a counted attempt. Returns 0, ERR_PIN_* or STORAGE_ERR_*; the key is cleared on any
  * failure. */
 int storage_unlock(const char *pin);
-/* STORAGE_ERR_IO, not NOT_FOUND, when the share is missing but a slot could not be read. */
+/* STORAGE_ERR_IO, not NOT_FOUND, when the share is missing but a slot could not be read;
+ * STORAGE_ERR_IO, not DECRYPT, when the decrypt never started or the engine failed:
+ * DECRYPT only for a slot whose tag does not match. */
 int storage_load_share(const char *group, char *share_hex, size_t len);
 
 int storage_delete_share(const char *group);

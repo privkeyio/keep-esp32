@@ -822,6 +822,8 @@ def damaged_shares(build):
     r = d.rpc("test_migrate_shares")
     check("a share that could not be read leaves migration incomplete, not unmigratable",
           r["status"] != 0 and r["migrated"] == 0 and r["unmigratable"] == 0)
+    expect_error("a share that could not be read says so, not that it is missing",
+                 lambda: d.rpc("get_share_pubkey", {"group": "dmg"}), "Share storage could not be read")
     d.rpc("test_fail_share_load", {"group": "dmg", "kind": "unlisted"})
     r = d.rpc("test_migrate_shares")
     check("a slot that cannot be read while listing leaves migration incomplete",

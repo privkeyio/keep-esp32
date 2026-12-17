@@ -59,13 +59,13 @@ int storage_load_share(const char *group, char *share_hex, size_t len) {
                 return shares[i].load_error;
             }
             if (strlen(shares[i].share_hex) >= len) {
-                return -1;
+                return STORAGE_ERR_INVALID_DATA;
             }
             strcpy(share_hex, shares[i].share_hex);
-            return 0;
+            return STORAGE_OK;
         }
     }
-    return -1;
+    return STORAGE_ERR_NOT_FOUND;
 }
 
 int storage_delete_share(const char *group) {
@@ -304,6 +304,37 @@ void ux_report_warden_pin(bool saved) {
     }
 }
 
+static void test_fail_share_load(cJSON *params, int id, rpc_response_t *resp) {
+    /* "damaged": the slot fails authentication as storage.c reports it; "missing": listed
+     * but no load matches its name; "unreadable": a read that may succeed next time;
+     * "unlisted": its slot cannot be read while listing; "none" clears any of them. */
+    cJSON *group = cJSON_GetObjectItem(params, "group");
+    cJSON *kind = cJSON_GetObjectItem(params, "kind");
+    int code = -1;
+    if (cJSON_IsString(kind)) {
+        code = strcmp(kind->valuestring, "damaged") == 0      ? STORAGE_ERR_DECRYPT
+               : strcmp(kind->valuestring, "missing") == 0    ? STORAGE_ERR_NOT_FOUND
+               : strcmp(kind->valuestring, "unreadable") == 0 ? STORAGE_ERR_IO
+               : strcmp(kind->valuestring, "unlisted") == 0   ? STORAGE_ERR_IO
+               : strcmp(kind->valuestring, "none") == 0       ? STORAGE_OK
+                                                              : -1;
+    }
+    bool unlisted = cJSON_IsString(kind) && strcmp(kind->valuestring, "unlisted") == 0;
+    int slot = -1;
+    for (int i = 0; cJSON_IsString(group) && i < STORAGE_MAX_SHARES; i++) {
+        if (shares[i].used && strcmp(shares[i].group, group->valuestring) == 0) {
+            slot = i;
+        }
+    }
+    if (slot >= 0 && code != -1) {
+        shares[slot].load_error = code;
+        shares[slot].unlisted = unlisted;
+        protocol_success(resp, id, "{\"ok\":true}");
+    } else {
+        protocol_error(resp, id, PROTOCOL_ERR_PARAMS, "bad group or kind");
+    }
+}
+
 static void handle_test_method(const char *line, int id, rpc_response_t *resp) {
     cJSON *root = cJSON_Parse(line);
     cJSON *method = root ? cJSON_GetObjectItem(root, "method") : NULL;
@@ -341,34 +372,7 @@ static void handle_test_method(const char *line, int id, rpc_response_t *resp) {
             protocol_error(resp, id, PROTOCOL_ERR_SHARE, "Share not found");
         }
     } else if (strcmp(m, "test_fail_share_load") == 0 && params) {
-        /* "damaged": the slot fails authentication as storage.c reports it; "missing": listed
-         * but no load matches its name; "unreadable": a read that may succeed next time;
-         * "unlisted": its slot cannot be read while listing; "none" clears any of them. */
-        cJSON *group = cJSON_GetObjectItem(params, "group");
-        cJSON *kind = cJSON_GetObjectItem(params, "kind");
-        int code = -1;
-        if (cJSON_IsString(kind)) {
-            code = strcmp(kind->valuestring, "damaged") == 0      ? STORAGE_ERR_DECRYPT
-                   : strcmp(kind->valuestring, "missing") == 0    ? STORAGE_ERR_NOT_FOUND
-                   : strcmp(kind->valuestring, "unreadable") == 0 ? STORAGE_ERR_IO
-                   : strcmp(kind->valuestring, "unlisted") == 0   ? STORAGE_ERR_IO
-                   : strcmp(kind->valuestring, "none") == 0       ? STORAGE_OK
-                                                                  : -1;
-        }
-        bool unlisted = cJSON_IsString(kind) && strcmp(kind->valuestring, "unlisted") == 0;
-        int slot = -1;
-        for (int i = 0; cJSON_IsString(group) && i < STORAGE_MAX_SHARES; i++) {
-            if (shares[i].used && strcmp(shares[i].group, group->valuestring) == 0) {
-                slot = i;
-            }
-        }
-        if (slot >= 0 && code != -1) {
-            shares[slot].load_error = code;
-            shares[slot].unlisted = unlisted;
-            protocol_success(resp, id, "{\"ok\":true}");
-        } else {
-            protocol_error(resp, id, PROTOCOL_ERR_PARAMS, "bad group or kind");
-        }
+        test_fail_share_load(params, id, resp);
     } else if (strcmp(m, "test_migrate_shares") == 0) {
         /* What unlock runs on the device. */
         int migrated = 0, unmigratable = 0;

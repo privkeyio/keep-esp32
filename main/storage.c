@@ -195,7 +195,9 @@ static int migrate_slot_v1_to_v2(int slot_idx, share_slot_t *slot) {
                                  plaintext);
     if (ret != 0) {
         secure_memzero(plaintext, sizeof(plaintext));
-        return STORAGE_ERR_DECRYPT;
+        /* Nothing has been written yet, so a decrypt that did not run to a verdict leaves the
+         * slot as it was for the next unlock to retry. */
+        return ret == STORAGE_CRYPTO_ERR_AUTH ? STORAGE_ERR_DECRYPT : STORAGE_ERR_MIGRATION;
     }
 
     null_terminate_group(slot);
@@ -302,13 +304,18 @@ static int recover_interrupted_slot(int slot_idx) {
 
     uint8_t plaintext[STORAGE_SHARE_LEN];
 
-    if (slot.format_version == STORAGE_FORMAT_V2) {
+    /* Any format but V1 is checked with its group as AAD first: a marker left for a retry
+     * can point at a slot rewritten in the current format since. */
+    if (!slot_is_v1(&slot)) {
         int ret = storage_crypto_decrypt(slot.share_data, actual_len, (const uint8_t *)slot.group,
                                          STORAGE_GROUP_LEN + 1, slot.nonce, slot.tag, plaintext);
         secure_memzero(plaintext, sizeof(plaintext));
         if (ret == 0) {
             ESP_LOGI(TAG, "Interrupted slot %d is valid V2, no recovery needed", slot_idx);
             return STORAGE_OK;
+        }
+        if (ret != STORAGE_CRYPTO_ERR_AUTH) {
+            return STORAGE_ERR_IO;
         }
     }
 
@@ -319,6 +326,11 @@ static int recover_interrupted_slot(int slot_idx) {
         ESP_LOGI(TAG, "Interrupted slot %d recoverable as V1, will re-migrate", slot_idx);
         slot.format_version = STORAGE_FORMAT_V1;
         return STORAGE_OK;
+    }
+    /* Only a slot proven not to authenticate is cleared; an engine error, a decrypt that
+     * never started, or any value no branch expects is not proof, and keeps it. */
+    if (ret != STORAGE_CRYPTO_ERR_AUTH) {
+        return STORAGE_ERR_IO;
     }
 
     ESP_LOGW(TAG, "Interrupted slot %d unrecoverable, clearing", slot_idx);
@@ -400,24 +412,29 @@ int storage_migrate_if_needed(void) {
     }
 
     uint8_t interrupted_slot;
+    bool marker_held = false;
     if (check_migration_marker(&interrupted_slot)) {
         ESP_LOGW(TAG, "Detected interrupted migration for slot %d, attempting recovery",
                  interrupted_slot);
-        if (interrupted_slot < MAX_SHARES) {
-            int recover_ret = recover_interrupted_slot(interrupted_slot);
-            if (recover_ret != STORAGE_OK) {
-                ESP_LOGE(TAG, "Failed to recover interrupted slot %d: %d", interrupted_slot,
-                         recover_ret);
+        int recover_ret =
+            interrupted_slot < MAX_SHARES ? recover_interrupted_slot(interrupted_slot) : STORAGE_OK;
+        /* The marker stays for the next unlock to retry, and no other slot is migrated
+         * meanwhile: a migration writes its own marker and would replace this one. */
+        if (recover_ret == STORAGE_ERR_IO) {
+            ESP_LOGE(TAG, "Could not recover interrupted slot %d; retrying at next unlock",
+                     interrupted_slot);
+            marker_held = true;
+        } else {
+            int clear_ret = clear_migration_marker();
+            if (clear_ret != STORAGE_OK) {
+                ESP_LOGE(TAG, "Failed to clear migration marker");
+                return clear_ret;
             }
-        }
-        int clear_ret = clear_migration_marker();
-        if (clear_ret != STORAGE_OK) {
-            ESP_LOGE(TAG, "Failed to clear migration marker");
-            return clear_ret;
         }
     }
 
     int migrated = 0;
+    bool deferred = false;
     for (int i = 0; i < MAX_SHARES; i++) {
         share_slot_t slot;
         esp_err_t err =
@@ -427,10 +444,21 @@ int storage_migrate_if_needed(void) {
         }
         null_terminate_group(&slot);
 
+        if (slot_is_v1(&slot) && marker_held) {
+            secure_memzero(&slot, sizeof(slot));
+            deferred = true;
+            continue;
+        }
         if (slot_is_v1(&slot)) {
             ESP_LOGD(TAG, "Migrating slot %d from V1 to V2", i);
             int ret = migrate_slot_v1_to_v2(i, &slot);
             secure_memzero(&slot, sizeof(slot));
+            if (ret == STORAGE_ERR_MIGRATION) {
+                ESP_LOGW(TAG, "Slot %d could not be decrypted to migrate; retrying at next unlock",
+                         i);
+                deferred = true;
+                continue;
+            }
             if (ret != STORAGE_OK) {
                 ESP_LOGE(TAG, "Migration failed for slot %d: %d", i, ret);
                 return ret;
@@ -449,7 +477,7 @@ int storage_migrate_if_needed(void) {
     if (erase_ret != STORAGE_OK) {
         ESP_LOGW(TAG, "Could not erase retired checkpoints: %d", erase_ret);
     }
-    return STORAGE_OK;
+    return deferred ? STORAGE_ERR_MIGRATION : STORAGE_OK;
 }
 
 int storage_save_share(const char *group, const char *share_hex) {
@@ -548,17 +576,37 @@ int storage_save_share(const char *group, const char *share_hex) {
     return (err == ESP_OK) ? STORAGE_OK : STORAGE_ERR_IO;
 }
 
-/* The PIN was proven at unlock, so a slot that fails to decrypt here is damaged or
- * tampered, not a guess, and is not counted as a PIN attempt. */
+/* The storage_crypto_decrypt result for `slot`, with the AAD its format uses. */
 static int decrypt_slot(share_slot_t *slot, uint16_t data_len, uint8_t *out) {
     bool is_v1 = slot_is_v1(slot);
-    if (storage_crypto_decrypt(
-            slot->share_data, data_len, is_v1 ? NULL : (const uint8_t *)slot->group,
-            is_v1 ? 0 : STORAGE_GROUP_LEN + 1, slot->nonce, slot->tag, out) != 0) {
-        ESP_LOGE(TAG, "Share decryption failed - slot damaged or tampered");
-        return STORAGE_ERR_DECRYPT;
+    return storage_crypto_decrypt(slot->share_data, data_len,
+                                  is_v1 ? NULL : (const uint8_t *)slot->group,
+                                  is_v1 ? 0 : STORAGE_GROUP_LEN + 1, slot->nonce, slot->tag, out);
+}
+
+/* Decrypts slot `i` under the PIN being checked and discards the result: STORAGE_OK,
+ * STORAGE_ERR_IO when the slot could not be read or the decrypt never started, otherwise
+ * STORAGE_ERR_DECRYPT. An engine error or a value no branch expects refuses the PIN, so
+ * the check fails closed. */
+static int try_slot(int i) {
+    share_slot_t slot;
+    int ret = STORAGE_ERR_IO;
+    if (esp_partition_read(storage_partition, (size_t)i * STORAGE_SHARE_SLOT_SIZE, &slot,
+                           sizeof(slot)) == ESP_OK) {
+        null_terminate_group(&slot);
+        uint8_t decrypted[STORAGE_SHARE_LEN];
+        int dec = decrypt_slot(&slot, slot_data_len(&slot), decrypted);
+        secure_memzero(decrypted, sizeof(decrypted));
+        ret = STORAGE_ERR_DECRYPT;
+        if (dec == 0) {
+            ret = STORAGE_OK;
+        } else if (dec == -1 || dec > 0) {
+            ESP_LOGE(TAG, "Share decryption could not be run: %d", dec);
+            ret = STORAGE_ERR_IO;
+        }
     }
-    return STORAGE_OK;
+    secure_memzero(&slot, sizeof(slot));
+    return ret;
 }
 
 /* Proves the PIN against the stored shares as one counted attempt, accepted if any share
@@ -590,29 +638,31 @@ static int verify_pin_with_shares(void) {
         return STORAGE_ERR_IO;
     }
     bool proven = false;
-    bool tried = false;
+    bool refused = false;
+    bool saw_io = false;
     for (int i = 0; i < MAX_SHARES && !proven; i++) {
-        share_slot_t slot;
         if (!valid[i]) {
             continue;
         }
-        if (esp_partition_read(storage_partition, (size_t)i * STORAGE_SHARE_SLOT_SIZE, &slot,
-                               sizeof(slot)) != ESP_OK) {
-            secure_memzero(&slot, sizeof(slot));
-            /* A decrypt that already failed under this PIN still counts. */
-            if (tried) {
-                storage_crypto_record_attempt(false);
-            } else {
-                storage_crypto_abandon_attempt();
-            }
-            return STORAGE_ERR_IO;
+        int ret = try_slot(i);
+        if (ret == STORAGE_OK) {
+            proven = true;
+        } else if (ret == STORAGE_ERR_IO) {
+            saw_io = true;
+        } else {
+            refused = true;
         }
-        tried = true;
-        null_terminate_group(&slot);
-        uint8_t decrypted[STORAGE_SHARE_LEN];
-        proven = decrypt_slot(&slot, slot_data_len(&slot), decrypted) == STORAGE_OK;
-        secure_memzero(decrypted, sizeof(decrypted));
-        secure_memzero(&slot, sizeof(slot));
+    }
+    /* A slot that could not be read, or a decrypt that never started, says nothing about
+     * the PIN, so the attempt is abandoned: but only when no slot proved or refused it, on a
+     * second look too. Any other outcome counts, so a skipped branch fails closed. */
+    if (!proven && !refused && saw_io) {
+        if (!refused && saw_io) {
+            storage_crypto_abandon_attempt();
+        } else {
+            storage_crypto_record_attempt(false);
+        }
+        return STORAGE_ERR_IO;
     }
     int saved = storage_crypto_record_attempt(proven);
     if (!proven) {
@@ -648,6 +698,49 @@ int storage_unlock(const char *pin) {
     return ret;
 }
 
+/* STORAGE_ERR_NOT_FOUND when `slot` does not hold `padded_group`'s share, so the caller
+ * keeps looking; otherwise the result of loading it. */
+static int load_matching_slot(share_slot_t *slot, const char *padded_group, char *share_hex,
+                              size_t len) {
+    if (!slot_is_valid(slot)) {
+        return STORAGE_ERR_NOT_FOUND;
+    }
+    null_terminate_group(slot);
+    if (ct_compare(slot->group, padded_group, STORAGE_GROUP_LEN + 1) != 0) {
+        return STORAGE_ERR_NOT_FOUND;
+    }
+
+    uint16_t actual_len = slot_data_len(slot);
+    if (actual_len * 2 + 1 > len) {
+        ESP_LOGE(TAG, "Output buffer too small");
+        secure_memzero(slot, sizeof(*slot));
+        return STORAGE_ERR_INVALID_DATA;
+    }
+    if (!(slot->share_len & ENCRYPTED_FLAG)) {
+        secure_memzero(slot, sizeof(*slot));
+        return STORAGE_ERR_INVALID_DATA;
+    }
+
+    /* The PIN was proven at unlock, so a tag mismatch here is a damaged or tampered slot,
+     * not a guess, and is not counted. Anything else may read next time and is
+     * STORAGE_ERR_IO, so a share is never reported damaged on an engine error. */
+    uint8_t decrypted[STORAGE_SHARE_LEN];
+    int ret = decrypt_slot(slot, actual_len, decrypted);
+    if (ret == 0) {
+        bytes_to_hex(decrypted, actual_len, share_hex, len);
+        ret = STORAGE_OK;
+    } else if (ret == STORAGE_CRYPTO_ERR_AUTH) {
+        ESP_LOGE(TAG, "Share decryption failed - slot damaged or tampered");
+        ret = STORAGE_ERR_DECRYPT;
+    } else {
+        ESP_LOGE(TAG, "Share decryption could not be run: %d", ret);
+        ret = STORAGE_ERR_IO;
+    }
+    secure_memzero(decrypted, sizeof(decrypted));
+    secure_memzero(slot, sizeof(*slot));
+    return ret;
+}
+
 int storage_load_share(const char *group, char *share_hex, size_t len) {
     KEEP_ASSERT(group != NULL);
     KEEP_ASSERT(share_hex != NULL);
@@ -676,37 +769,10 @@ int storage_load_share(const char *group, char *share_hex, size_t len) {
             read_failed = true;
             continue;
         }
-        if (!slot_is_valid(&slot)) {
-            continue;
-        }
-
-        null_terminate_group(&slot);
-        if (ct_compare(slot.group, padded_group, STORAGE_GROUP_LEN + 1) != 0) {
-            continue;
-        }
-
-        uint16_t actual_len = slot_data_len(&slot);
-        if (actual_len * 2 + 1 > len) {
-            ESP_LOGE(TAG, "Output buffer too small");
-            secure_memzero(&slot, sizeof(slot));
-            return STORAGE_ERR_INVALID_DATA;
-        }
-
-        if (!(slot.share_len & ENCRYPTED_FLAG)) {
-            secure_memzero(&slot, sizeof(slot));
-            return STORAGE_ERR_INVALID_DATA;
-        }
-
-        uint8_t decrypted[STORAGE_SHARE_LEN];
-        int ret = decrypt_slot(&slot, actual_len, decrypted);
-        if (ret != STORAGE_OK) {
-            secure_memzero(&slot, sizeof(slot));
+        int ret = load_matching_slot(&slot, padded_group, share_hex, len);
+        if (ret != STORAGE_ERR_NOT_FOUND) {
             return ret;
         }
-        bytes_to_hex(decrypted, actual_len, share_hex, len);
-        secure_memzero(decrypted, sizeof(decrypted));
-        secure_memzero(&slot, sizeof(slot));
-        return STORAGE_OK;
     }
 
     return read_failed ? STORAGE_ERR_IO : STORAGE_ERR_NOT_FOUND;
@@ -781,7 +847,8 @@ int storage_list_shares_ex(char groups[][STORAGE_GROUP_LEN + 1], int max_groups,
     if (read_failed) {
         *read_failed = false;
     }
-    if (!initialized) {
+    /* Not KEEP_ASSERT: its ERR_ASSERT is positive and would read as a count. */
+    if (!initialized || !groups || max_groups < 0) {
         return -1;
     }
 

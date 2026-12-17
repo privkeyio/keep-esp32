@@ -52,6 +52,13 @@ int storage_crypto_encrypt(const uint8_t *plaintext, size_t plaintext_len, const
                            size_t aad_len, uint8_t nonce[STORAGE_CRYPTO_NONCE_SIZE],
                            uint8_t *ciphertext, uint8_t tag[STORAGE_CRYPTO_TAG_SIZE]);
 
+#define STORAGE_CRYPTO_ERR_AUTH   -2
+#define STORAGE_CRYPTO_ERR_ENGINE -3
+/* 0; STORAGE_CRYPTO_ERR_AUTH when the tag does not match (wrong key or damaged data);
+ * STORAGE_CRYPTO_ERR_ENGINE when the decrypt started but failed for any other reason, which
+ * proves nothing about the data; or -1 when the decrypt never started (no key, bad
+ * arguments, or the cipher could not be set up). A PIN check counts AUTH, ENGINE and any
+ * other negative value as a refusal; a path that erases data acts only on exactly AUTH. */
 int storage_crypto_decrypt(const uint8_t *ciphertext, size_t ciphertext_len, const uint8_t *aad,
                            size_t aad_len, const uint8_t nonce[STORAGE_CRYPTO_NONCE_SIZE],
                            const uint8_t tag[STORAGE_CRYPTO_TAG_SIZE], uint8_t *plaintext);
