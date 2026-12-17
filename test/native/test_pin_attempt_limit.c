@@ -86,6 +86,7 @@ se_status_t se_get_serial(uint8_t serial[SE_SERIAL_SIZE]) {
 #define STORAGE_CRYPTO_MAX_PIN_LEN 64
 #define STORAGE_CRYPTO_NO_VERIFIER 1
 #define STORAGE_CRYPTO_ERR_AUTH    -2
+#define STORAGE_CRYPTO_ERR_ENGINE  -3
 
 #include "crypto_asm.h"
 #include "random_utils.h"
@@ -630,7 +631,8 @@ static int test_unlock_verifier(void) {
 }
 
 static int test_decrypt_tamper_is_auth_failure(void) {
-    TEST("a tampered tag is an authentication failure; no key means the decrypt never ran");
+    TEST("a tampered tag is an authentication failure, an engine error is not, and no key "
+         "means the decrypt never ran");
     reset_test_state();
     pin_state_loaded = false;
     if (storage_crypto_init("1234") != 0)
@@ -658,6 +660,15 @@ static int test_decrypt_tamper_is_auth_failure(void) {
         FAIL("a tag mismatch must read as an authentication failure");
     if (no_key != -1)
         FAIL("a decrypt with no key must read as never run");
+    if (storage_crypto_init("1234") != 0)
+        FAIL("init failed");
+    uint8_t overlap[sizeof(ct) + 1];
+    memcpy(overlap, ct, sizeof(ct));
+    int engine =
+        storage_crypto_decrypt(overlap, sizeof(ct), aad, sizeof(aad), nonce, tag, overlap + 1);
+    storage_crypto_clear();
+    if (engine != STORAGE_CRYPTO_ERR_ENGINE)
+        FAIL("a decrypt the engine rejects must not read as an authentication failure");
     PASS();
     return 0;
 }

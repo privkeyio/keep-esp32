@@ -59,11 +59,23 @@ static inline bool storage_crypto_can_keep_verifier(void) {
 
 #define STORAGE_CRYPTO_NO_VERIFIER 1
 #define STORAGE_CRYPTO_ERR_AUTH    -2
+#define STORAGE_CRYPTO_ERR_ENGINE  -3
 static int mock_check_verifier_result = STORAGE_CRYPTO_NO_VERIFIER;
 static int mock_store_verifier_result = 0;
 static int mock_store_verifier_calls = 0;
 static int mock_decrypt_result = 0;
 static int mock_decrypt_fail_first = 0;
+/* Results for the next decrypts in order, 0 meaning a normal decrypt; used before the
+ * other overrides. */
+static int mock_decrypt_seq[16];
+static int mock_decrypt_seq_len = 0;
+static int mock_decrypt_seq_pos = 0;
+
+static inline void mock_decrypt_sequence(const int *seq, int n) {
+    memcpy(mock_decrypt_seq, seq, (size_t)n * sizeof(*seq));
+    mock_decrypt_seq_len = n;
+    mock_decrypt_seq_pos = 0;
+}
 
 static inline int storage_crypto_check_verifier(void) {
     return mock_check_verifier_result;
@@ -159,7 +171,12 @@ static inline int storage_crypto_decrypt(const uint8_t *ciphertext, size_t len, 
                                          const uint8_t tag[STORAGE_CRYPTO_TAG_SIZE],
                                          uint8_t *plaintext) {
     mock_decrypt_saw_begin = mock_begin_attempt_calls > 0;
-    if (mock_decrypt_fail_first > 0) {
+    if (mock_decrypt_seq_pos < mock_decrypt_seq_len) {
+        int next = mock_decrypt_seq[mock_decrypt_seq_pos++];
+        if (next != 0) {
+            return next;
+        }
+    } else if (mock_decrypt_fail_first > 0) {
         mock_decrypt_fail_first--;
         return STORAGE_CRYPTO_ERR_AUTH;
     }

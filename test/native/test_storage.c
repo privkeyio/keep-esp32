@@ -160,6 +160,11 @@ static int test_load_does_not_count_attempts(void) {
     mock_decrypt_result = 0;
     if (ret != STORAGE_ERR_IO)
         FAIL("a decrypt that could not run is a retryable error, not a damaged slot");
+    mock_decrypt_result = STORAGE_CRYPTO_ERR_ENGINE;
+    ret = storage_load_share("grp", loaded, sizeof(loaded));
+    mock_decrypt_result = 0;
+    if (ret != STORAGE_ERR_IO)
+        FAIL("an engine error is a retryable error, not a damaged slot");
     if (mock_begin_attempt_calls || mock_record_success_calls || mock_record_failure_calls)
         FAIL("the PIN was proven at unlock; loads must not count attempts");
     PASS();
@@ -240,6 +245,18 @@ static int test_unlock_verifies_pin(void) {
         FAIL("a decrypt that could not run must refuse without storing a verifier");
     if (mock_record_failure_calls != 0 || mock_abandon_attempt_calls != 1)
         FAIL("a decrypt that could not run says nothing of the PIN and must not count it");
+    mock_record_failure_calls = 0;
+    mock_abandon_attempt_calls = 0;
+    if (unlock_case(STORAGE_CRYPTO_NO_VERIFIER, true, STORAGE_CRYPTO_ERR_ENGINE, 0, &stores) !=
+            ERR_PIN_INVALID ||
+        stores || storage_crypto_is_initialized())
+        FAIL("an engine error once the decrypt started must refuse the PIN");
+    if (mock_record_failure_calls != 1 || mock_abandon_attempt_calls)
+        FAIL("an engine error under the PIN check must count, failing closed");
+    mock_record_failure_calls = 0;
+    if (unlock_case(STORAGE_CRYPTO_NO_VERIFIER, true, -7, 0, &stores) != ERR_PIN_INVALID ||
+        mock_record_failure_calls != 1)
+        FAIL("a decrypt result no branch expects must count as a refusal");
     if (unlock_case(STORAGE_CRYPTO_NO_VERIFIER, false, 0, 0, &stores) != 0 || stores != 1)
         FAIL("with no shares the PIN should become the verifier");
     if (unlock_case(STORAGE_CRYPTO_NO_VERIFIER, false, 0, -1, &stores) != STORAGE_ERR_IO ||
@@ -331,7 +348,7 @@ static int test_unlock_storage_edge_cases(void) {
     ret = unlock_case_keep_flash(&stores);
     mock_reads_before_fault = -1;
     mock_decrypt_result = 0;
-    if (ret != STORAGE_ERR_IO || mock_abandon_attempt_calls || mock_record_failure_calls != 1)
+    if (ret != ERR_PIN_INVALID || mock_abandon_attempt_calls || mock_record_failure_calls != 1)
         FAIL("a read fault after a failed decrypt must still count the PIN");
 
     reset_flash();
@@ -345,9 +362,55 @@ static int test_unlock_storage_edge_cases(void) {
     mock_record_failure_calls = 0;
     ret = unlock_case_keep_flash(&stores);
     mock_decrypt_result = 0;
-    if (ret != STORAGE_ERR_IO || mock_abandon_attempt_calls || mock_record_failure_calls != 1 ||
+    if (ret != ERR_PIN_INVALID || mock_abandon_attempt_calls || mock_record_failure_calls != 1 ||
         stores || storage_crypto_is_initialized())
-        FAIL("an engine failure after a failed decrypt must still count the PIN");
+        FAIL("a decrypt that never started after a failed decrypt must still count the PIN");
+    mock_crypto_initialized = true;
+
+    static const int io_then_refused[] = {-1, STORAGE_CRYPTO_ERR_AUTH};
+    reset_flash();
+    storage_init();
+    mock_crypto_initialized = true;
+    storage_save_share("grp", "deadbeef");
+    storage_save_share("grp2", "deadbeef");
+    mock_decrypt_sequence(io_then_refused, 2);
+    mock_abandon_attempt_calls = 0;
+    mock_record_failure_calls = 0;
+    ret = unlock_case_keep_flash(&stores);
+    if (ret != ERR_PIN_INVALID || mock_abandon_attempt_calls || mock_record_failure_calls != 1 ||
+        stores || storage_crypto_is_initialized())
+        FAIL("a refusal after a decrypt that never started must count the PIN");
+    mock_crypto_initialized = true;
+
+    static const int io_then_ok[] = {-1, 0};
+    reset_flash();
+    storage_init();
+    mock_crypto_initialized = true;
+    storage_save_share("grp", "deadbeef");
+    storage_save_share("grp2", "deadbeef");
+    mock_decrypt_sequence(io_then_ok, 2);
+    mock_abandon_attempt_calls = 0;
+    mock_record_failure_calls = 0;
+    mock_record_success_calls = 0;
+    ret = unlock_case_keep_flash(&stores);
+    if (ret != 0 || stores != 1 || mock_abandon_attempt_calls || mock_record_failure_calls ||
+        mock_record_success_calls != 1)
+        FAIL("a decrypt that never started must not stop a later share proving the PIN");
+
+    static const int io_all[] = {-1, -1};
+    reset_flash();
+    storage_init();
+    mock_crypto_initialized = true;
+    storage_save_share("grp", "deadbeef");
+    storage_save_share("grp2", "deadbeef");
+    mock_decrypt_sequence(io_all, 2);
+    mock_abandon_attempt_calls = 0;
+    mock_record_failure_calls = 0;
+    mock_record_success_calls = 0;
+    ret = unlock_case_keep_flash(&stores);
+    if (ret != STORAGE_ERR_IO || stores || mock_abandon_attempt_calls != 1 ||
+        mock_record_failure_calls || mock_record_success_calls || storage_crypto_is_initialized())
+        FAIL("when no decrypt could start, the attempt must be abandoned, not counted");
     mock_crypto_initialized = true;
 
     reset_flash();
@@ -1050,6 +1113,109 @@ static int test_retired_checkpoints_erased(void) {
     return 0;
 }
 
+static void put_v1_slot(int idx, const char *group) {
+    share_slot_t v1;
+    memset(&v1, 0, sizeof(v1));
+    strncpy(v1.group, group, STORAGE_GROUP_LEN);
+    v1.format_version = STORAGE_FORMAT_V1;
+    uint8_t plaintext[] = {0xde, 0xad, 0xbe, 0xef};
+    uint8_t encrypted[STORAGE_SHARE_LEN];
+    storage_crypto_encrypt(plaintext, sizeof(plaintext), NULL, 0, v1.nonce, encrypted, v1.tag);
+    v1.share_len = sizeof(plaintext) | ENCRYPTED_FLAG;
+    memcpy(v1.share_data, encrypted, sizeof(plaintext));
+    memcpy(mock_flash + (size_t)idx * STORAGE_SHARE_SLOT_SIZE, &v1, sizeof(v1));
+}
+
+static bool slot_version_is(int idx, uint8_t version) {
+    return mock_flash[(size_t)idx * STORAGE_SHARE_SLOT_SIZE +
+                      offsetof(share_slot_t, format_version)] == version;
+}
+
+static int test_interrupted_slot_engine_error_keeps_marker(void) {
+    TEST("an engine error keeps an interrupted slot and its marker for the next unlock");
+    reset_flash();
+    if (storage_init() != 0)
+        FAIL("init failed");
+    mock_crypto_initialized = true;
+    if (storage_save_share("keep", "deadbeef") != 0)
+        FAIL("save failed");
+    if (write_migration_marker(0) != STORAGE_OK)
+        FAIL("marker write failed");
+    uint8_t before[STORAGE_SHARE_SLOT_SIZE];
+    memcpy(before, mock_flash, sizeof(before));
+    mock_decrypt_result = STORAGE_CRYPTO_ERR_ENGINE;
+    int ret = storage_migrate_if_needed();
+    mock_decrypt_result = 0;
+    if (ret != STORAGE_OK)
+        FAIL("a recovery that could not run must not fail the unlock");
+    if (memcmp(before, mock_flash, sizeof(before)) != 0)
+        FAIL("an engine error cleared a slot it never proved bad");
+    if (!check_migration_marker(NULL))
+        FAIL("the marker must stay so the next unlock retries the recovery");
+    if (storage_migrate_if_needed() != STORAGE_OK || check_migration_marker(NULL))
+        FAIL("a recovery that runs must clear the marker");
+    if (memcmp(before, mock_flash, sizeof(before)) != 0)
+        FAIL("a slot that decrypts must be kept");
+
+    put_v1_slot(1, "old");
+    if (write_migration_marker(1) != STORAGE_OK)
+        FAIL("marker write failed");
+    mock_decrypt_result = STORAGE_CRYPTO_ERR_ENGINE;
+    ret = storage_migrate_if_needed();
+    mock_decrypt_result = 0;
+    if (ret != STORAGE_ERR_MIGRATION || !slot_version_is(1, STORAGE_FORMAT_V1) ||
+        !check_migration_marker(NULL))
+        FAIL("a V1 slot an engine error could not check must stay V1 with its marker");
+    if (storage_migrate_if_needed() != STORAGE_OK || check_migration_marker(NULL) ||
+        !slot_version_is(1, STORAGE_FORMAT_CURRENT))
+        FAIL("the next unlock must recover and migrate it");
+
+    if (write_migration_marker(0) != STORAGE_OK)
+        FAIL("marker write failed");
+    mock_decrypt_result = STORAGE_CRYPTO_ERR_AUTH;
+    ret = storage_migrate_if_needed();
+    mock_decrypt_result = 0;
+    if (ret != STORAGE_OK || storage_has_share("keep") || check_migration_marker(NULL))
+        FAIL("an interrupted slot proven not to authenticate must be cleared");
+    if (!storage_has_share("old"))
+        FAIL("clearing one slot must leave the others");
+    PASS();
+    return 0;
+}
+
+static int test_v1_engine_error_defers_slot(void) {
+    TEST("an engine error migrating one V1 slot defers it without failing the unlock");
+    reset_flash();
+    if (storage_init() != 0)
+        FAIL("init failed");
+    mock_crypto_initialized = true;
+    put_v1_slot(0, "first");
+    put_v1_slot(1, "second");
+    static const int engine_then_ok[] = {STORAGE_CRYPTO_ERR_ENGINE, 0};
+    mock_decrypt_sequence(engine_then_ok, 2);
+    int ret = storage_migrate_if_needed();
+    if (ret != STORAGE_ERR_MIGRATION)
+        FAIL("a deferred slot must be reported as a warning, not a storage failure");
+    if (!slot_version_is(0, STORAGE_FORMAT_V1) || !slot_version_is(1, STORAGE_FORMAT_CURRENT))
+        FAIL("the slot that could not be decrypted stays V1 and the healthy one is migrated");
+    if (storage_migrate_if_needed() != STORAGE_OK || !slot_version_is(0, STORAGE_FORMAT_CURRENT))
+        FAIL("the next unlock must migrate the deferred slot");
+    char loaded[32];
+    if (storage_load_share("first", loaded, sizeof(loaded)) != 0 || strcmp(loaded, "deadbeef"))
+        FAIL("the deferred share must load after it migrates");
+
+    reset_flash();
+    storage_init();
+    put_v1_slot(0, "first");
+    mock_reads_before_fault = 2;
+    ret = storage_migrate_if_needed();
+    mock_reads_before_fault = -1;
+    if (ret != STORAGE_ERR_IO || !slot_version_is(0, STORAGE_FORMAT_V1))
+        FAIL("a flash fault while rewriting a slot must still fail the migration");
+    PASS();
+    return 0;
+}
+
 static int test_interrupted_slot_kept_on_engine_error(void) {
     TEST("an interrupted slot is not cleared when the decrypt could not run");
     reset_flash();
@@ -1129,6 +1295,8 @@ int main(void) {
     failures += test_retired_checkpoints_erased();
     failures += test_retired_checkpoint_fault_keeps_unlock();
     failures += test_interrupted_slot_kept_on_engine_error();
+    failures += test_interrupted_slot_engine_error_keeps_marker();
+    failures += test_v1_engine_error_defers_slot();
     failures += test_export_rate_limit_initial();
     failures += test_export_rate_limit_after_attempts();
     failures += test_export_lockout_after_failures();

@@ -856,9 +856,10 @@ int storage_crypto_decrypt(const uint8_t *ciphertext, size_t ciphertext_len, con
         mbedtls_gcm_auth_decrypt(&gcm, ciphertext_len, nonce, STORAGE_CRYPTO_NONCE_SIZE, aad,
                                  aad_len, tag, STORAGE_CRYPTO_TAG_SIZE, ciphertext, plaintext);
     mbedtls_gcm_free(&gcm);
-    /* Once auth_decrypt has run, the tag may have been compared, so every failure from it
-     * reads as an authentication failure: -1 is kept for a decrypt that never started. */
-    return (ret == 0) ? 0 : STORAGE_CRYPTO_ERR_AUTH;
+    if (ret == 0) {
+        return 0;
+    }
+    return ret == MBEDTLS_ERR_GCM_AUTH_FAILED ? STORAGE_CRYPTO_ERR_AUTH : STORAGE_CRYPTO_ERR_ENGINE;
 }
 
 #ifdef UNIT_TEST
