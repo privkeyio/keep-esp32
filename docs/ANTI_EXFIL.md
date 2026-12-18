@@ -5,7 +5,7 @@ Status: **proposal for discussion.** Nothing here is implemented. The issue asks
 Statements are tagged as follows:
 
 - **[est]** is an established result or a documented behaviour of a named protocol or library.
-- **[code]** was read from the code at the commit this document was written against: `components/frost_tr`, `main/frost_signer.c`, frost-core 3.0.0 and frost-secp256k1-tr 3.0.0 from the cargo registry, and keep at v0.15.1.
+- **[code]** was read from the code at the commit this document was written against: `components/frost_tr`, `main/frost_signer.c`, frost-core 3.0.0 and frost-secp256k1-tr 3.0.0 from the cargo registry, and keep at v0.16.0.
 - **[analysis]** is this document's own reasoning. It has not been reviewed or proven.
 - **[unverified]** is recalled from memory and was not checked against the source while writing. Check it before relying on it.
 
@@ -16,17 +16,19 @@ Signing goes through `components/frost_tr`, which wraps ZF FROST (`frost-secp256
 | Step | Device | Host (keep over USB JSON-RPC) |
 |---|---|---|
 | `frost_commit` | `frost::round1::commit(share, DeviceRng)` draws the hiding nonce `d` and the binding nonce `e`. Each is `H3(32 random bytes ‖ share)`. The device keeps the 64 nonce bytes in RAM and returns `SigningCommitments (D, E)`. | Publishes `(D, E)` to the coordinator and its peers. |
-| `frost_sign` | Rebuilds the nonces with `SigningNonces::from_nonces`, checks that its own `(D, E)` appears unchanged in the `SigningPackage`, runs `round2::sign`, re-verifies its own share, and wipes the nonces. | Forwards `z_i`. |
+| `frost_sign` | Rebuilds the nonces with `SigningNonces::from_nonces`, checks that its own `(D, E)` appears unchanged in the `SigningPackage`, runs `round2::sign`, re-verifies its own share, and wipes the nonces. | Verifies `z_i` against keep's pinned key package (keep ≥ v0.16.0), then publishes keep's own serialization of it. |
 
 Where the outputs go **[code]**:
 
 - **KFP v2 (`keep-frost-net`).** Commitments and shares are NIP-44-encrypted to each recipient. Every peer, and the coordinator, sees `(D_i, E_i)` and `z_i`.
-- **keep-cli's hardware path (`frost_network/hardware.rs`).** It publishes the commitment and the share as plaintext kind-21105 event content. Anyone who can read the relay sees both.
+- **keep-cli's hardware path (`keep-cli/src/commands/frost_network/hardware.rs`).** It publishes the commitment and the share as plaintext kind-21105 event content. Anyone who can read the relay sees both.
 - **Device-side KFP.** The device's KFP primitives (`ftr_kfp_*`, #180) exist in `frost_tr`, but nothing in `main/` calls them yet.
 
 ## 2. Threat model
 
 **Adversary.** The attacker controls the device firmware: a supply-chain implant, a malicious update, or a backdoored build that passes Secure Boot because it was signed. The attacker also observes some of the outputs: relay traffic, the coordinator, a peer, or the blockchain. The goal is to recover a share, or the group key, while every signature keeps verifying, so that neither the host nor the coordinator notices anything.
+
+**Anti-exfil only matters on a device with Secure Boot.** Secure Boot is an opt-in build overlay (`sdkconfig.defaults.secureboot`), and flash encryption is commented out even there [code]. Without Secure Boot, anyone with USB access can flash firmware that simply hands over the share. Without flash encryption, anyone with physical access can read the PIN-encrypted share from flash and brute-force the PIN offline (`main/storage_crypto.h` says so) [code]. Neither attacker needs a covert channel. The adversary above is the one that remains once the boot chain is locked: firmware that carries a valid signature but is not honest. The same reasoning bears on A′ in section 4: its premise is a compromised host, and a compromised host reflashes a device without Secure Boot outright **[analysis]**.
 
 **What the device controls.** In FROST (Komlo and Goldberg, *FROST*, SAC 2020; RFC 9591, 2024) **[est]** participant `i` publishes `D_i = d_i·G` and `E_i = e_i·G`. Every participant then computes:
 
@@ -46,8 +48,9 @@ The channels below are ordered by severity **[analysis]**:
 1. **Predictable nonces leak the whole share in one signature.** Suppose the firmware sets `d_i, e_i = PRF(K_att, session data)` instead of drawing them at random. Anyone who knows `K_att` and sees `z_i` and the signing package computes `s_i = (z_i − d_i − ρ_i·e_i) / (λ_i·c)`, then undoes the public negations and tweaks. This needs no grinding. Without `K_att`, the commitments look uniformly random. This is the classic kleptographic setting (Young and Yung, *The Dark Side of "Black-Box" Cryptography*, CRYPTO 1996, and *Kleptography*, EUROCRYPT 1997) **[est]**. On the hardware path, `z_i` is public on the relay. On KFP v2, every peer and the coordinator see it.
 2. **When every signer runs the same compromised firmware, the chain alone is enough.** If all `t` signers in a session derive their nonces from `K_att`, then `k = Σ ±(d_j + ρ_j·e_j)` is known. The on-chain `(R, z)` then gives the tweaked group secret, and from it the group key. A fleet of identical devices is exactly this case.
 3. **Commitment-only observers.** Suppose the observer sees `(D_i, E_i)` but not `z_i`. A SETUP-style construction can still hand the attacker the *next* session's nonces: for example, derive `d_{j+1}` from ECDH between `d_j` and the attacker's key. Channel 1 then completes the attack. Pure subliminal encoding in `D_i` and `E_i` costs about `2^b` base-point multiplications for `b` bits per point. That is slow on this core, but nothing bounds it.
-4. **Aborts.** In round 2 the device sees `R` before it releases `z_i`. It can refuse unless `R` meets some predicate, which leaks at most about one bit per abort. The host sees every abort.
-5. **Timing and other outputs.** See section 6.
+4. **Aborts.** In round 2 the device sees `R` before it releases `z_i`. It can refuse unless `R` meets some predicate. The information is in *when* it aborts, not just whether: an abort after `k` clean sessions carries about `log2(k)` bits, and each abort the user acknowledges opens another use. The host sees every abort.
+5. **Timing.** The device chooses how long each `frost_commit` and `frost_sign` takes, anywhere up to the 30 s session window (`SESSION_TIMEOUT_MS`), and it already sleeps for a firmware-chosen random 100 to 1000 µs on these paths (`ag_random_delay_us`) [code]. keep publishes each result as soon as the device returns it [code], so a relay reader sees the latency from event arrival times and `created_at`. Section 6 estimates the bandwidth.
+6. **Other outputs.** See section 6.
 
 **What FROST's structure does and does not do [analysis]:**
 
@@ -94,13 +97,13 @@ host                                          device
 h <- 32 fresh random bytes (new per frost_commit, never reused on retry)
 C = SHA256_tag("keep/ae/commit", h)
 frost_commit{..., ae_host_commitment: C} ---->
-                                              (d, e) as today; store C with the session
+                                              (d, e) as today; store C and raw (D, E) with the session
                                   <---------- (D, E)   (raw, never published)
 x = h ‖ session_id ‖ D ‖ E
 t_d = SHA256_tag("keep/ae/tweak/d", x) mod n   -- two separate hashes,
 t_e = SHA256_tag("keep/ae/tweak/e", x) mod n   -- each a full-width scalar
 D' = D + t_d·G ;  E' = E + t_e·G
-publish keep's own serialization of (D', E') over KFP / kind 21105 / 21106
+publish keep's own serialization of (D', E') over KFP / kind 21105
                 ... coordinator builds SigningPackage with (D', E') ...
 frost_sign{..., signing_package, ae_host_entropy: h} ---->
                                               check SHA256_tag("keep/ae/commit", h) == C, else refuse
@@ -123,7 +126,12 @@ The tweak must never be one SHA-256 output split into two 128-bit halves: given 
   - `Y_i` was fixed at keygen.
   - Together these leave exactly one valid `z_i`.
 
-  Without the check, the device could return an arbitrary 32-byte `z_i`, for example its share encrypted to the attacker. The aggregate would fail, but the bytes would already be out. `Y_i` and `Y` must come from a `PublicKeyPackage` that keep pinned at import or keygen, never from the device at signing time. Today keep's hardware path pins neither: it asks the device for them (`get_share_pubkey`) and never calls `verify_signature_share` **[code]**.
+  Without the check, the device could return an arbitrary 32-byte `z_i`, for example its share encrypted to the attacker. The aggregate would fail, but the bytes would already be out. `Y_i` and `Y` must come from a `PublicKeyPackage` that keep pinned at import or keygen, never from the device at signing time. keep v0.16.0 already does this, independent of anti-exfil (keep#1299, fixed by keep#1301) **[code]**:
+  - `PinnedShare::from_share` takes the identifier, `Y_i` and `Y` from keep's own key package, not from the device.
+  - `PinnedShare::verify` rebuilds the package tweaked by the BIP-32 path and TapTweak (`spend_public_key_package`) and calls frost-core's `verify_signature_share` against it.
+  - `round2` runs that check before it returns the share, and returns keep's own serialization of the parsed share (`share.serialize()`), not the device's hex. The commitment is likewise re-encoded by keep (`encode_commitment`).
+
+  So today the host already refuses an invalid `z_i` before it leaves. What it cannot do without anti-exfil is tell a share built on attacker-known nonces from an honest one: both verify.
 - **The device.** It checks the commitment opening `H_c(h) = C`. Its existing check that the package contains its own commitment, now the tweaked one, catches a host that published something else.
 
 **Secrecy of `h` [analysis].** `h` has two separate requirements:
@@ -131,12 +139,12 @@ The tweak must never be one SHA-256 output split into two 128-bit halves: given 
 - **Unknown to the device until `(D, E)` are committed.** Otherwise the device grinds its nonces against the tweak.
 - **Unknown to the attacker forever.** The effective nonce is `k_i = d + t_d + ρ_i(e + t_e)`. A device keyed with `K_att` lets the attacker know `d` and `e`, and `z_i` is public, so anyone who later learns `h` gets `t_d`, `t_e`, then `s_i = (z_i − k_i)/(λ_i·c)` (up to the public negations). A leak of `h` years later is a leak of the share.
 
-Consequences: never log `h`; store it encrypted at rest when held for 21106 pre-commitments; wipe it after the share verifies; in A′, send `h_i` only over a confidential channel (on the plaintext 21105 path it would be published). "Honest host" below means: `h` is drawn from a sound RNG and is never readable by the attacker. A cloned VM snapshot or a weak host RNG breaks it.
+Consequences: never log `h`; never store it at rest (this is one reason section 4 scopes kind-21106 pre-commitments out); wipe it after the share verifies; in A′, send `h_i` only over a confidential channel (on the plaintext 21105 path it would be published). "Honest host" below means: `h` is drawn from a sound RNG and is never readable by the attacker. A cloned VM snapshot or a weak host RNG breaks it.
 
 **What it defends against [analysis]:**
 
 - Covered: channels 1 to 3 in section 2, for every session where the host runs the protocol, including the case where every signer runs the same compromised firmware, provided each signer's host is honest in the sense above. Each participant's effective nonce becomes `d + t_d` with `t_d` uniform and unknown to the device when it committed, so the published `(D', E')` and the aggregate `R` are uniform whatever the device did.
-- Remains: the abort channel and anything outside the FROST nonces (section 6).
+- Remains: the abort and timing channels, and anything outside the FROST nonces (section 6).
 - Not covered at all: a host that colludes with the device, leaks `h`, or draws it from a weak or cloned RNG.
 
 **Why the host commits to `h` [analysis]:**
@@ -164,7 +172,7 @@ Consequences: never log `h`; store it encrypted at rest when held for 21106 pre-
 
 **Cost on the ESP32-S3 [analysis]:**
 
-- Device: three tagged SHA-256 calls (the opening of `C` and one per tweak scalar) and two scalar additions. It adds no point multiplications, because `from_nonces` already does the two base-point multiplications that the own-commitment check needs today. The cost is negligible next to `round2::sign`.
+- Device: three tagged SHA-256 calls (the opening of `C` and one per tweak scalar) and two scalar additions. The tweak hash needs the raw `(D, E)` at `frost_sign`, but today `signing_session_t` keeps only the 64 nonce bytes and the commitments are a local in `frost_commit` [code]. Either store the raw 66 bytes in the session (recommended), which adds no point multiplications because `from_nonces` already does the two base-point multiplications the own-commitment check needs, or recompute `(D, E)` from the untweaked nonces at a cost of two more base-point multiplications. Either way the cost is small next to `round2::sign`.
 - Host: two base-point multiplications and one share verification.
 - RPC: one 32-byte field on each of the two existing calls, with no extra round trip.
 
@@ -173,13 +181,18 @@ Consequences: never log `h`; store it encrypted at rest when held for 21106 pre-
 - **Device RPC.**
   - Add optional `ae_host_commitment` to `frost_commit` and `ae_host_entropy` to `frost_sign`.
   - Advertise a capability in `get_status`.
-  - Fold `h` into the `package_hash` that the retry path compares, so a retry with a different `h` is refused rather than answered with the cached share.
+  - Fold `h` into the `package_hash` that the retry path compares, so a retry with a different `h` is refused rather than answered with the cached share. This is defense in depth and protocol hygiene, not a fix for a leak: only one `h` opens `C`, so a different `h` already fails the opening check, and replaying the cached `z_i` for the same `h` reveals nothing new **[analysis]**.
   - A session committed with `C` must refuse `frost_sign` without `h`, and a session committed without `C` must refuse `h`.
   - Old firmware fails closed: it ignores the fields, then refuses at the own-commitment check because the package holds `(D', E')`.
-- **keep (host).**
-  - Pin `Y_i` and `Y` (the `PublicKeyPackage`) at import or keygen, and stop taking them from the device at signing time.
-  - Hardware signer path: fresh `h` per `frost_commit`, tweak the commitments, keep `h` until round 2, verify the share against the BIP-32/TapTweak-adjusted package, wipe `h`, and publish only keep's own re-serialization of `(D', E')` and `z_i`.
-  - Nonce pre-commit (kind 21106): store `h` alongside each pre-published commitment, encrypted at rest, and wipe it after use. `h` must stay secret forever (see "Secrecy of `h`"); a later leak gives up the share to whoever holds the device's key.
+- **keep (host), already in v0.16.0** (keep#1301) **[code]**:
+  - `Y_i` and `Y` pinned from keep's own key package (`PinnedShare`), never taken from the device at signing time.
+  - Each share verified against the BIP-32/TapTweak-adjusted package before `round2` returns it.
+  - Only keep's own re-serialization of the commitment and of `z_i` is published.
+- **keep (host), still to do.**
+  - Hardware signer path: fresh `h` per `frost_commit`, send `C`, compute `(D', E')` from the raw `(D, E)` and publish those instead, hold `h` in memory until round 2, send it with `frost_sign`, and wipe it after the share verifies. The existing verification then runs against a package holding `(D', E')` with no change.
+  - The abort and timing policy in section 5.
+  - That is a bounded change to one command path and the signer's two RPC calls, plus tests that force each parity combination **[analysis]**.
+- **Nonce pre-commitment (kind 21106): out of scope for hardware.** keep v0.16.0 already refuses hardware pre-commitment, because protocol 2 firmware keeps nonces in RAM for one 30 s session bound to its message [code]. Anti-exfil would make it worse, not better: keep would have to store `h` at rest for every pre-published commitment, and `h` must stay secret forever (see "Secrecy of `h`"), so a later leak of keep's disk would give up the share to whoever holds the device's key. A does not cover 21106 **[analysis]**.
 - **Coordinator, peers and KFP messages: none.** The commitment and share formats are unchanged, and no other party can tell whether a participant used anti-exfil.
 - **Policy (optional).** A Warden policy flag could make the device refuse signing without anti-exfil. This adds little, because a malicious device ignores its own policy. Enforcement has to live on the host.
 
@@ -193,13 +206,18 @@ Same construction, but the coordinator sends `C_i` in the sign request and `h_i`
 
 **Not recommended.** It adds protocol churn for little added protection.
 
-### B. Coordinator verifies only the aggregate (status quo)
+### B. Share verification without anti-exfil (status quo)
 
-The coordinator checks the final BIP-340 signature, and frost-core checks individual shares only when aggregation fails. **[analysis]**
+There are two layers today:
 
-- **What it protects:** it catches *invalid* shares, which covers faults and a device that sends garbage. Even then, the garbage has already been transmitted by the time it is caught.
-- **What it does not protect:** channels 1 to 3 all produce valid shares and a valid signature, and none of them is detected.
-- **Cost:** none.
+- **Host, on keep's hardware path (keep ≥ v0.16.0).** keep verifies each device share against its pinned, tweaked key package before the share leaves the host (section 4, "Who verifies what") [code]. An invalid share, such as a device sending its share encrypted to the attacker as 32 bytes of `z_i`, is refused and never published.
+- **Coordinator.** It checks the final BIP-340 signature, and frost-core checks individual shares only when aggregation fails [analysis]. On paths without host verification, an invalid share has already been transmitted by the time it is caught.
+
+Assessment **[analysis]**:
+
+- **What it protects:** invalid shares, which covers faults and a device that sends garbage. On keep's hardware path they are now stopped at the host.
+- **What it does not protect:** channels 1 to 3 all produce *valid* shares and a valid signature, so they pass both layers undetected. Verification checks that `z_i` is consistent with `(D, E)` and `Y_i`; it cannot check that the nonces behind `(D, E)` were random. That gap is the case for A.
+- **Cost:** none beyond what keep already does.
 
 The only mitigation available without protocol work is to mix signer types: include at least one signer that is not the same firmware and that draws honest randomness. This blocks channel 2 for chain-only observers. It does nothing against channels 1 and 3, because those observers see `z_i`.
 
@@ -231,7 +249,9 @@ Adopt **A**:
 - Make it fail-closed:
   - The host refuses devices that lack the capability, unless the user explicitly opts out.
   - The host counts as an abort every commit-time refusal, timeout (sessions expire after 30 s [code]), USB reset, and malformed or invalid share. It collapses the device's error codes (`"Signing refused (%d)"` [code]) to one bit and never forwards them.
-  - On the first abort after a reveal, the host alarms and stops using the device until the user acknowledges. This bounds the abort channel better than a per-message retry cap **[analysis]**.
+  - Every abort alarms, not only those after a reveal: the host stops using the device until the user acknowledges. Commit-time refusals need this as much as round-2 aborts. When the device answers a peer's request, whether it committed is visible on the relay, and the firmware has plausible-looking refusals to hide behind (`"RNG health check failed, device in safe mode"`, `"No free session slots"` [code]), so a refusal that is only counted is about one bit per session for free. On keep's current initiator path `frost_commit` runs before anything is published, so a refusal there leaves no event on the relay; its only trace is when the user retries **[analysis]**. If alarming on every commit-time refusal proves unusable, the fallback is a small counted budget that the user acknowledges when it runs out; that leaves the channel open at about one bit per budgeted refusal, and SECURITY.md should say so rather than call it closed **[analysis]**.
+  - Even with alarms, an abort carries about `log2(k)` bits when it comes after `k` clean sessions, and each acknowledgement allows another. The alarm bounds the rate by the user's patience, not to zero **[analysis]**.
+  - Release on a fixed schedule. The host publishes the commitment and the share at fixed offsets from the start of each round (for example, the share exactly `T` after `frost_sign` was sent), never as soon as the device answers, and treats any response later than a tight bound as an abort. `T` and the bound should come from measured honest latency **[unverified: no measurement yet]**. This turns the timing channel into the abort channel, which the alarm already covers. Without it, a malicious device that varies its latency inside the 30 s window gets roughly one bit per call that a relay reader can see (a fast/slow split survives network jitter), and more if the reader resolves latency to the second, which `created_at` allows. At two calls per session that is a 256-bit share in roughly 100 to 200 sessions, with no abort and no alarm. On keep's current hardware path `frost_commit` runs before the sign request is published, so its latency has no public reference point and only the `frost_sign` call clearly counts; that roughly doubles the session count rather than closing the channel **[analysis]**.
 - It costs almost nothing on the device and needs no fork of frost-secp256k1-tr.
 - Coordinator and KFP messages are unchanged, so it can ship as a device-and-keep change without coordinating every participant.
 
@@ -250,7 +270,10 @@ Scope it honestly: A closes the *FROST-nonce* channel under an honest host, mean
   - A device that encrypts its own KFP traffic is unauditable by its host. This conflicts with keeping all transport secrets on the device, and the maintainers need to decide before device-side KFP goes further.
 - **`kfp::sign_event`.** The `aux` for this BIP-340 signature is drawn on the device, so the same mechanism could leak the transport key. That key is SHA-256-derived from the share, so leaking it does not give up the share, but it does allow impersonation and reading the device's KFP traffic.
 - **`export_share`.** The host supplies the passphrase, so it can re-derive the key and check the AES-GCM ciphertext against its pinned share. The free channels are the device-drawn salt and 12-byte GCM nonce [code]. The backup is the share itself, so this matters only if the export leaves the host.
-- **Commit-time refusals, aborts, error strings and timing.** The device can refuse `frost_commit` as well as `frost_sign`. These are low-bandwidth channels. Hosts can bound them (section 5), but cannot eliminate them.
+- **Commit-time refusals, aborts, error strings and timing.** The device can refuse `frost_commit` as well as `frost_sign`, and it controls its latency on both. Their bandwidth depends entirely on the host policy **[analysis]**:
+  - Today, with no policy: timing gives a relay reader about one bit per call, so a 256-bit share leaks in roughly 100 to 200 sessions (two calls each), or a few hundred on keep's current path where only `frost_sign` latency is observable. A counted but unalarmed commit-time refusal adds about one bit per session where the device answers a peer's request; on keep's initiator path it leaves only retry timing. On keep's hardware path a failed call publishes nothing, and the device's (sanitized) error text reaches only the local console [code], so error strings are a channel only if they are logged somewhere the attacker reads.
+  - With section 5's policy (fixed release schedule, alarm on every abort): timing collapses into the abort channel, and each abort carries about `log2(k)` bits after `k` clean sessions, gated by a user acknowledgement each time.
+  - Hosts can bound these, but cannot eliminate them.
 - **Device-side DKG.** Not present today. If it is ever added, the device's DKG commitments and proofs of knowledge become another channel.
 
 ## 7. Dependence on the secp256k1-zkp migration (#129)
@@ -266,8 +289,8 @@ Scope it honestly: A closes the *FROST-nonce* channel under an honest host, mean
 1. **Entropy source.** Is the local host (A) the right source, or does the threat model include a compromised host with an honest coordinator (A′)?
 2. **Default.** Should anti-exfil be on by default, with fail-closed refusal of old firmware, or opt-in at first?
 3. **Formal argument.** Do committed host offsets on an honest participant's commitments weaken FROST unforgeability? A reduction sketch **[analysis]**, with `H_c` the `"keep/ae/commit"` hash and `H_t` the pair of `"keep/ae/tweak/d"` and `"keep/ae/tweak/e"` hashes (both programmed): given an attacker `A` against the tweaked protocol, `B` runs `A`, extracts `h` from `A`'s queries to `H_c`, takes a plain-FROST commitment `(D*, E*)`, draws `t_d, t_e` at random, gives `A` the pair `D = D* − t_d·G`, `E = E* − t_e·G`, and programs `H_t(h, sid, D, E) := (t_d, t_e)`. The views are identical, so a concurrent ROS, Drijvers or Wagner attack on the tweaked signer is one on plain FROST. It needs: `C` fixed before `(D, E)` leave the device; the tweak a domain-separated random-oracle hash over all of `D ‖ E` and `h` with two independent full-width outputs; `H_c` and `H_t` domain-separated; single-use nonces (`signer.rs` wipes them before signing [code]); and the device refusing `h` for sessions without `C`. Plain-FROST security then comes from Bellare, Crites, Komlo, Maller, Tessaro and Zhu, and from Crites, Komlo and Maller **[unverified: exact titles and theorem conditions]**. Does this sketch need to be written out and reviewed before shipping?
-4. **Hash inputs.** Should the group key, the signer index and the message go into the tweak hash, in addition to the session id, `D` and `E`? Domain tags need to be fixed jointly with keep.
-5. **Nonce pre-commitment (kind 21106).** Is keep willing to hold `h` per pre-published commitment, and what happens to commitments whose `h` is lost?
-6. **Abort policy.** Section 5 proposes alarm-on-first-abort-after-reveal. Is that acceptable for usability, given USB resets and timeouts count as aborts?
+4. **Hash inputs.** Proposed answer **[analysis]**: the reduction in question 3 does not need more inputs, because a fresh `(D, E)` already makes each hash input unique. Add the group key and the signer index anyway, for domain separation between groups and participants; the message adds little, since the device already binds it to the session at `frost_commit` [code]. The exact encoding and domain tags need to be fixed jointly with keep.
+5. **Nonce pre-commitment (kind 21106).** Proposed answer: out of scope for hardware (section 4). keep v0.16.0 already refuses hardware pre-commitment because device sessions are RAM-only and last 30 s [code], and pre-commitment with anti-exfil would require storing `h` at rest, which turns a leak of keep's disk into a leak of the share. Is that acceptable?
+6. **Abort policy.** Section 5 proposes an alarm on every abort, commit-time refusals and timeouts included, plus a fixed release schedule. Is that acceptable for usability, given USB resets and timeouts count as aborts, or is a small acknowledged budget needed, at the cost of leaving that channel open?
 7. **Device-side KFP.** Should the announce proof and NIP-44 sealing stay on the device (unauditable, section 6) or move to the host? This choice bounds what anti-exfil can claim.
 8. **Option C.** Is C worth tracking, given the cost estimate and the lack of a FROST construction?

@@ -37,7 +37,7 @@ Note that `rng_healthy`, `self_test_ok` and `rng_failed_checks` stay green in al
 
 The device stores FROST threshold key shares, not full private keys. Signing requires coordination with other participants via the Keep CLI over Nostr relays. The device itself never sees the full private key.
 
-The host cannot check that the device's signing nonces are random, so compromised firmware could leak its share through them while every signature still verifies. [`ANTI_EXFIL.md`](ANTI_EXFIL.md) proposes a design to close that channel; it is not implemented.
+The host cannot check that the device's signing nonces are random, so compromised firmware could leak its share through them while every signature still verifies. keep (v0.16.0 and later) verifies every device signature share against its own pinned key before publishing it, which stops an invalid share but not a valid one built on nonces the attacker knows. [`ANTI_EXFIL.md`](ANTI_EXFIL.md) proposes a design to close that channel (#164); it is not implemented. Until #164 is resolved, do not use keep-esp32 to hold shares that protect real funds: compromised firmware could leak the share with no visible failure.
 
 ## Timing Side Channels
 
